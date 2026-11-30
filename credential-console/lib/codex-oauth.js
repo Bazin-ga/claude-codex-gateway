@@ -80,7 +80,8 @@ export function parseCodexAuthorizationRedirect(value) {
 }
 
 function assertCodeShape(code) {
-  if (!/^[A-Za-z0-9._~-]+$/.test(code)) {
+  // `/` is for Google: the Gemini flow shares this parser, and its codes start with `4/`.
+  if (!/^[A-Za-z0-9._~/-]+$/.test(code)) {
     throw new Error('authorization code contains unexpected characters');
   }
   return code;
