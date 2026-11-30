@@ -142,7 +142,9 @@ function versionOf(id) {
  * list under those names; it lists its own (`gemini-3.1-pro-high`, ...). An id
  * the account offers is sent as is. Anything else is matched by family — lite,
  * flash or pro — to the newest Gemini model of that family the account has, so a
- * client's defaults keep working. With no list to consult, the name goes through.
+ * client's defaults keep working. Where no model says "pro" (Gemini 4's code
+ * names), pro goes to the backend's default agent model. With no list to
+ * consult, the name goes through.
  */
 export function resolveGeminiModel(requested, models) {
   const id = String(requested ?? '').replace(/^models\//, '');
@@ -159,7 +161,14 @@ export function resolveGeminiModel(requested, models) {
     return candidate.includes('pro');
   });
   // A lite request falls back to flash: a lite model is a cheaper flash.
-  const pool = ofFamily(family).length ? ofFamily(family) : family === 'lite' ? ofFamily('flash') : [];
+  let pool = ofFamily(family).length ? ofFamily(family) : family === 'lite' ? ofFamily('flash') : [];
+  if (!pool.length && family === 'pro') {
+    // Gemini 4 drops "pro" for code names. The backend names its default agent
+    // model; failing that, the newest model that is neither flash nor lite.
+    const preferred = gemini.find((model) => model.isDefault);
+    if (preferred) return preferred.id;
+    pool = gemini.filter((model) => !/flash|lite/i.test(model.id));
+  }
   if (!pool.length) return id;
   const rank = (model) => [
     versionOf(model.id),

@@ -329,6 +329,7 @@ export async function fetchGeminiModels({
     accessToken, fetchImpl, baseUrl,
   });
   const models = body?.models && typeof body.models === 'object' ? body.models : {};
+  const defaultId = typeof body?.defaultAgentModelId === 'string' ? body.defaultAgentModelId : null;
   return Object.entries(models).map(([id, info]) => {
     const quota = info?.quotaInfo ?? null;
     const fraction = Number(quota?.remainingFraction);
@@ -342,6 +343,10 @@ export async function fetchGeminiModels({
         ? Math.min(1, Math.max(0, fraction))
         : quota?.resetTime ? 0 : null,
       resetTime: typeof quota?.resetTime === 'string' ? quota.resetTime : null,
+      // The backend's own default agent model. Gemini 4 models carry code names
+      // (argon, hydrogen, ...) rather than "pro", so this is the only statement
+      // of which one stands where "pro" used to.
+      isDefault: id === defaultId,
     };
   });
 }
