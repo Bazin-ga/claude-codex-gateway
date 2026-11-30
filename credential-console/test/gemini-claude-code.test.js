@@ -11,6 +11,7 @@ import {
   anthropicToGemini,
   createAnthropicStream,
   geminiSchema,
+  geminiModelId,
   geminiToAnthropicMessage,
   isGeminiModelName,
 } from '../lib/gemini-anthropic.js';
@@ -21,6 +22,10 @@ test('only gemini-* model names are taken off the Claude route', () => {
   assert.equal(isGeminiModelName('claude-opus-5-5'), false);
   assert.equal(isGeminiModelName('deepseek-v4-flash'), false);
   assert.equal(isGeminiModelName(null), false);
+  // Claude Code's 1M marker rides on the name; Google is sent the bare id.
+  assert.equal(isGeminiModelName('gemini-4-neon-high[1m]'), true);
+  assert.equal(geminiModelId('gemini-4-neon-high[1m]'), 'gemini-4-neon-high');
+  assert.equal(isGeminiModelName('gemini-4-neon-high[1m] '), false);
 });
 
 test('tool schemas are reduced to what Gemini accepts', () => {
@@ -264,6 +269,10 @@ test('a family name resolves, and count_tokens for a Gemini model is answered he
   const response = await app.call({ model: 'gemini-pro', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] });
   assert.equal(response.status, 200);
   assert.equal(app.googleCalls[0].body.model, 'gemini-4-neon-high');
+  const marked = await app.call({ model: 'gemini-4-neon-high[1m]', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal(marked.status, 200);
+  assert.equal(app.googleCalls[1].body.model, 'gemini-4-neon-high');
+  assert.equal((await marked.json()).model, 'gemini-4-neon-high[1m]');
   const counted = await app.call({ model: 'gemini-pro', messages: [{ role: 'user', content: 'hello there' }] }, '/claude/v1/messages/count_tokens');
   assert.ok((await counted.json()).input_tokens > 0);
   assert.equal(app.anthropicCalls.length, 0);

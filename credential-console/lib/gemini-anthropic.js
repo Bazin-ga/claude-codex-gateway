@@ -27,7 +27,10 @@ import { geminiUsageSnapshot, resolveGeminiModel, wrapGeminiRequest } from './ge
  * here, keyed by the tool_use id, so a tool loop that stays on Gemini keeps it.
  */
 
-const GEMINI_MODEL = /^gemini-[A-Za-z0-9._-]{1,96}$/i;
+// An optional `[1m]`-style suffix is Claude Code's own window marker: it is
+// how a session is told a model it does not know has a 1M window, so it
+// compacts near 1M rather than at the 200k it assumes for an unknown name.
+const GEMINI_MODEL = /^gemini-[A-Za-z0-9._-]{1,96}(?:\[[0-9a-z]{1,8}\])?$/i;
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 10 * 60_000;
@@ -49,6 +52,11 @@ const IDENTITY_SCRUB = [
 
 export function isGeminiModelName(model) {
   return typeof model === 'string' && GEMINI_MODEL.test(model);
+}
+
+/** The model id without Claude Code's window suffix: what Google is sent. */
+export function geminiModelId(model) {
+  return String(model ?? '').replace(/\[[0-9a-z]{1,8}\]$/i, '');
 }
 
 function scrubIdentity(text) {
@@ -573,7 +581,7 @@ export function createGeminiBridge({
       sendAnthropicError(res, 503, 'No Gemini account is available to this device on the gateway. Switch back with /model.', { 'x-should-retry': 'false' });
       return;
     }
-    const blocked = typeof store.modelBlockRules === 'function' ? modelBlockRuleFor(store.modelBlockRules(), requested) : null;
+    const blocked = typeof store.modelBlockRules === 'function' ? modelBlockRuleFor(store.modelBlockRules(), geminiModelId(requested)) : null;
     if (blocked) {
       record({ statusCode: 403, outcome: 'model_blocked', requestBytes: raw.length });
       sendAnthropicError(res, 403, modelBlockMessage(blocked, requested), { 'x-should-retry': 'false' });
@@ -595,7 +603,7 @@ export function createGeminiBridge({
     } catch {
       listed = models.peek(account.id)?.models ?? null;
     }
-    const model = resolveGeminiModel(requested, listed);
+    const model = resolveGeminiModel(geminiModelId(requested), listed);
     await refreshHubVersion({ fetchImpl });
 
     const streaming = body.stream === true;
