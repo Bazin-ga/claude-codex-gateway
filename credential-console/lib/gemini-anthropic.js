@@ -59,6 +59,29 @@ export function geminiModelId(model) {
   return String(model ?? '').replace(/\[[0-9a-z]{1,8}\]$/i, '');
 }
 
+// Gemini's thinking levels are separate model ids (`gemini-4-neon-high`), in
+// the order Claude Code's effort levels run.
+const EFFORT_TIERS = ['low', 'medium', 'high', 'xhigh'];
+
+/**
+ * The model to ask for when a session names a Gemini model without its
+ * thinking level (`gemini-4-neon`): the level comes from the effort Claude
+ * Code sends (`output_config.effort`), so the client's own effort setting picks
+ * it. `max` asks for the highest level; no effort asks for high. A level the
+ * model does not have falls to the highest one below it. A name the account
+ * lists as it is — a level spelled out, or a model with no levels — is left
+ * alone.
+ */
+export function geminiModelForEffort(id, effort, models) {
+  if (!Array.isArray(models) || models.some((model) => model.id === id)) return id;
+  const offered = EFFORT_TIERS.filter((tier) => models.some((model) => model.id === `${id}-${tier}`));
+  if (!offered.length) return id;
+  const wanted = effort === 'max' ? 'xhigh' : EFFORT_TIERS.includes(effort) ? effort : 'high';
+  const ceiling = EFFORT_TIERS.indexOf(wanted);
+  const tier = offered.filter((candidate) => EFFORT_TIERS.indexOf(candidate) <= ceiling).pop() ?? offered[0];
+  return `${id}-${tier}`;
+}
+
 function scrubIdentity(text) {
   let out = String(text ?? '');
   for (const [pattern, replacement] of IDENTITY_SCRUB) out = out.replace(pattern, replacement);
@@ -603,7 +626,17 @@ export function createGeminiBridge({
     } catch {
       listed = models.peek(account.id)?.models ?? null;
     }
-    const model = resolveGeminiModel(geminiModelId(requested), listed);
+    const model = resolveGeminiModel(geminiModelForEffort(geminiModelId(requested), body.output_config?.effort, listed), listed);
+    // The level picked by effort is a model of its own, and may be the one a
+    // rule names.
+    const blockedTier = model !== geminiModelId(requested) && typeof store.modelBlockRules === 'function'
+      ? modelBlockRuleFor(store.modelBlockRules(), model)
+      : null;
+    if (blockedTier) {
+      record({ statusCode: 403, outcome: 'model_blocked', requestBytes: raw.length });
+      sendAnthropicError(res, 403, modelBlockMessage(blockedTier, model), { 'x-should-retry': 'false' });
+      return;
+    }
     await refreshHubVersion({ fetchImpl });
 
     const streaming = body.stream === true;
