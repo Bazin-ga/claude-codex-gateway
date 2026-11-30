@@ -55,6 +55,10 @@ test('accepts a bare code, the failed localhost address, or the address without 
     parseCodexAuthorizationRedirect('/auth/callback?state=xyz789&code=abc123#ignored'),
     { code: 'abc123', state: 'xyz789' },
   );
+  assert.deepEqual(
+    parseCodexAuthorizationRedirect('http://localhost:51121/oauth-callback?state=xyz789&code=4/0AXgoogle-code&scope=email'),
+    { code: '4/0AXgoogle-code', state: 'xyz789' },
+  );
   assert.throws(() => parseCodexAuthorizationRedirect('   '), /paste the authorization code/);
   assert.throws(
     () => parseCodexAuthorizationRedirect('http://localhost:1455/auth/callback?state=xyz789'),
