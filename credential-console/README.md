@@ -408,7 +408,7 @@ needs `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` and
 ### Gemini inside a Claude Code session
 
 A Claude Code session on the `/claude` route can switch to Gemini and back
-with `/model`: `/model gemini-4-neon-high` (any `gemini-*` name; family names
+with `/model`: `/model gemini-4-neon-high[1m]` (any `gemini-*` name; family names
 such as `gemini-pro` resolve as above), then `/model` back to a Claude model.
 The harness stays Claude Code's — tools, CLAUDE.md, hooks, history; only the
 model answering changes. `lib/gemini-anthropic.js` takes such a turn off the
@@ -426,8 +426,13 @@ translates the answer — streamed events included — back into Messages.
 - Thinking does not cross vendors: Claude thinking blocks are dropped; Gemini
   thoughts come back as thinking blocks. Gemini's function-call signatures are
   kept in memory by tool_use id so a tool loop on Gemini replays them.
-- `count_tokens` for a Gemini model is estimated here. Claude Code warns that
-  the name is not in its model catalog and auto-compacts at 200k; that is all.
+- Context window: Claude Code assumes 200k for a model it does not know and
+  compacts there. Gemini 4 and 3.8 Flash take 1,048,576 tokens, so switch with
+  the 1M marker: `/model gemini-4-neon-high[1m]`. Claude Code then sizes the
+  session at 1M (verified with 2.1.296: `contextWindow: 1000000`); the bridge
+  strips the marker before Google sees the id.
+- `count_tokens` for a Gemini model is estimated here. Claude Code still warns
+  that the name is not in its model catalog; that is all.
 - Switch between turns, not in the middle of a tool loop.
 
 Not covered: guest keys and quota failover for Gemini accounts.
