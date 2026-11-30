@@ -405,6 +405,31 @@ needs `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` and
 (`"extends": "acp", "command": ["gemini", "--acp"]`). The gateway URL defaults to
 `<public url>/gemini`; `CREDENTIAL_CONSOLE_GEMINI_GATEWAY_URL` overrides it.
 
+### Gemini inside a Claude Code session
+
+A Claude Code session on the `/claude` route can switch to Gemini and back
+with `/model`: `/model gemini-4-neon-high` (any `gemini-*` name; family names
+such as `gemini-pro` resolve as above), then `/model` back to a Claude model.
+The harness stays Claude Code's — tools, CLAUDE.md, hooks, history; only the
+model answering changes. `lib/gemini-anthropic.js` takes such a turn off the
+Claude route before it reaches an Anthropic account (ahead of the third-party
+relay, on the same body head), translates the Messages request to Gemini,
+sends it on a Gemini account through the same envelope as `/gemini`, and
+translates the answer — streamed events included — back into Messages.
+
+- Account: the device's first usable Gemini account (healthy before stored,
+  then oldest; private accounts honour their machine list). None → 503.
+- System prompt goes into the first user turn with "Claude Code" /
+  "Anthropic" scrubbed (Cloud Code refuses some of it as systemInstruction).
+- Tools: JSON Schema reduced to Gemini's subset; long MCP names aliased and
+  mapped back; server tools (web search) are not declared.
+- Thinking does not cross vendors: Claude thinking blocks are dropped; Gemini
+  thoughts come back as thinking blocks. Gemini's function-call signatures are
+  kept in memory by tool_use id so a tool loop on Gemini replays them.
+- `count_tokens` for a Gemini model is estimated here. Claude Code warns that
+  the name is not in its model catalog and auto-compacts at 200k; that is all.
+- Switch between turns, not in the middle of a tool loop.
+
 Not covered: guest keys and quota failover for Gemini accounts.
 
 ## AI onboarding and the private live guide
