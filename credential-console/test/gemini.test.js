@@ -226,7 +226,7 @@ async function geminiConsole(t, { openMode = true } = {}) {
     geminiUpstreamBaseUrl: 'https://cloudcode.test',
     geminiTokens: tokens,
     geminiOauthExchange: async ({ code, verifier }) => {
-      assert.equal(code, 'google-code');
+      assert.equal(code, '4/0AXgoogle-code');
       assert.ok(verifier);
       return { refreshToken: 'google-refresh-token', accessToken: 'fresh-access', expiresAtMs: Date.now() + 3600_000 };
     },
@@ -272,7 +272,7 @@ test('a Gemini account is registered, signed in, issued to a device and carries 
   assert.match(startedHtml, /Google may suspend|suspended accounts/);
 
   const completed = await fetch(`${app.baseUrl}/accounts/${account.id}/gemini-authorization/complete`, form({
-    authorization_code: `http://localhost:51121/oauth-callback?state=${state}&code=google-code&scope=x`,
+    authorization_code: `http://localhost:51121/oauth-callback?state=${state}&code=4/0AXgoogle-code&scope=x`,
   }));
   assert.equal(completed.status, 200, await completed.clone().text());
   assert.equal(account.status, 'healthy');
@@ -385,7 +385,7 @@ test('a signed-in Gemini email that does not match the registered one is refused
   const started = await (await fetch(`${app.baseUrl}/accounts/${account.id}/gemini-authorization/start`, form({}))).text();
   const state = new URL(started.match(/href="(https:\/\/accounts\.google\.com[^"]+)"/)[1].replaceAll('&amp;', '&')).searchParams.get('state');
   const completed = await fetch(`${app.baseUrl}/accounts/${account.id}/gemini-authorization/complete`, form({
-    authorization_code: `http://localhost:51121/oauth-callback?state=${state}&code=google-code`,
+    authorization_code: `http://localhost:51121/oauth-callback?state=${state}&code=4/0AXgoogle-code`,
   }));
   assert.equal(completed.status, 400);
   assert.match(await completed.text(), /does not match someone-else@gmail\.com/);
