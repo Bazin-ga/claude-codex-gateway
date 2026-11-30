@@ -357,6 +357,9 @@ export async function handleClaudeProxy(req, res, {
   usageSnapshotFor = () => null,
   exhaustion = quotaExhaustion,
   relay = null,
+  // Gemini turns inside a Claude Code session (`/model gemini-...`); see
+  // gemini-anthropic.js. Consulted before the relay, on the same body head.
+  geminiBridge = null,
 }) {
   const requestUrl = new URL(req.url, 'https://credential-console.invalid');
   const upstreamPath = requestUrl.pathname.slice('/claude'.length);
@@ -388,8 +391,13 @@ export async function handleClaudeProxy(req, res, {
   // of to an account. Any other turn carries on below, with the bytes read to
   // find out put back in front of the body by the gate code.
   let relayPrefix = null;
+  if (geminiBridge) {
+    const bridged = await geminiBridge.intercept(req, res, { device, path: upstreamPath });
+    if (bridged.handled) return;
+    relayPrefix = bridged.prefix;
+  }
   if (relay && upstreamPath === '/v1/messages') {
-    const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath });
+    const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath, prefix: relayPrefix });
     if (relayed.handled) return;
     relayPrefix = relayed.prefix;
   }
