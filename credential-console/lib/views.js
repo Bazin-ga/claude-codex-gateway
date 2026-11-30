@@ -4200,7 +4200,7 @@ export function dashboardView({
     account.provider === 'gemini' && accountCanReceiveDevice(account)
   ));
   const geminiOptions = geminiUsableAccounts.map((account) => (
-    `<option value="${escapeHtml(account.id)}">${escapeHtml(account.alias)}${account.email_label ? ` · ${escapeHtml(account.email_label)}` : ''}${privateMark(account)}</option>`
+    `<option value="${escapeHtml(account.id)}">${escapeHtml(account.alias)}${account.email_label ? ` · ${escapeHtml(account.email_label)}` : ''}</option>`
   )).join('');
   const geminiUsage = geminiUsableAccounts.map((account) => accountUsageView(account, {
     showAccount: geminiUsableAccounts.length > 1,

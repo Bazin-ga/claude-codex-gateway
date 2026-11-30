@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { sendJson } from './http.js';
-import { accountUsableByDevice } from './account-restriction.js';
 import { enqueueMetricSafely, log, unavailableUsage } from './proxy.js';
 import { readModelPrefix } from './model-gate.js';
 import { modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
@@ -519,7 +518,7 @@ export function createGeminiBridge({
       account.provider === 'gemini'
       && ['stored', 'healthy'].includes(account.status)
       && account.credential
-      && accountUsableByDevice(account, device)
+      // release/sg has no private accounts: every Gemini account is usable.
     ));
     // Healthy before merely stored; then the oldest, so the choice is stable.
     candidates.sort((a, b) => (a.status === 'healthy' ? 0 : 1) - (b.status === 'healthy' ? 0 : 1)

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Buffer } from 'node:buffer';
-import { ACCOUNT_RESTRICTED_MESSAGE } from './account-restriction.js';
+// release/sg has no private accounts (account-restriction.js); a restricted
+// resolution cannot happen here, the message is only a fallback.
+const ACCOUNT_RESTRICTED_MESSAGE = 'this account is not available to this device';
 import { sendJson } from './http.js';
 import { deviceToken } from './device-auth.js';
 import {
