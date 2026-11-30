@@ -726,10 +726,12 @@ export function createRelay({
    * here), else the prefix it read — which the caller must put back in front
    * of the body — or null when nothing was read.
    */
-  async function intercept(req, res, { device, kind, path }) {
-    if (!active() || req.method !== 'POST') return { handled: false, prefix: null };
+  async function intercept(req, res, { device, kind, path, prefix: given = null }) {
+    // A head already read by another interceptor is reused, not read again:
+    // those bytes are gone from the stream.
+    if (!active() || req.method !== 'POST') return { handled: false, prefix: given };
     const authenticatedAtMs = now();
-    const prefix = await readModelPrefix(req);
+    const prefix = given ?? await readModelPrefix(req);
     if (prefix.aborted || res.destroyed || (!prefix.ended && req.destroyed)) {
       return { handled: true, prefix: null };
     }

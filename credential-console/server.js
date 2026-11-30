@@ -33,6 +33,7 @@ import { GUEST_PROVIDERS, parseUsdAmount } from './lib/guest-keys.js';
 import { OPENAI_LONG_CONTEXT_ABOVE, summarizeApiSpend } from './lib/openai-api-pricing.js';
 import { BEDROCK_PROXY_PREFIX, handleBedrockProxy } from './lib/bedrock-proxy.js';
 import { GEMINI_PROXY_PREFIX, GeminiModelCache, handleGeminiProxy } from './lib/gemini-proxy.js';
+import { createGeminiBridge } from './lib/gemini-anthropic.js';
 import {
   GEMINI_UPSTREAM_BASE_URL,
   GeminiTokenCache,
@@ -483,6 +484,16 @@ export async function createCredentialConsole(options = {}) {
   const geminiUpstreamBaseUrl = options.geminiUpstreamBaseUrl ?? GEMINI_UPSTREAM_BASE_URL;
   const geminiTokens = options.geminiTokens ?? new GeminiTokenCache({ store, fetchImpl: geminiFetch });
   const geminiModels = new GeminiModelCache({ tokens: geminiTokens, fetchImpl: geminiFetch, baseUrl: geminiUpstreamBaseUrl });
+  // `/model gemini-...` inside a Claude Code session: the Claude route hands
+  // such a turn to this bridge, which answers it on a Gemini account.
+  const geminiBridge = createGeminiBridge({
+    store,
+    tokens: geminiTokens,
+    models: geminiModels,
+    upstreamBaseUrl: geminiUpstreamBaseUrl,
+    requestMetrics,
+    fetchImpl: geminiFetch,
+  });
   const usageMonitor = options.usageMonitor ?? await new UsageMonitor({
     store,
     geminiModels,
@@ -1791,6 +1802,7 @@ export async function createCredentialConsole(options = {}) {
     if (path.startsWith('/claude/')) {
       await handleClaudeProxy(req, res, {
         store,
+        geminiBridge,
         upstreamBaseUrl: options.claudeUpstreamBaseUrl,
         requestMetrics,
         usageSnapshotFor: (accountId) => usageMonitor.snapshotForAccount(accountId),

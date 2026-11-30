@@ -367,6 +367,9 @@ export async function handleClaudeProxy(req, res, {
   exhaustion = quotaExhaustion,
   quotaSignal = claudeQuotaSignal,
   relay = null,
+  // Gemini turns inside a Claude Code session (`/model gemini-...`); see
+  // gemini-anthropic.js. Consulted before the relay, on the same body head.
+  geminiBridge = null,
 }) {
   const requestUrl = new URL(req.url, 'https://credential-console.invalid');
   const upstreamPath = requestUrl.pathname.slice('/claude'.length);
@@ -401,8 +404,13 @@ export async function handleClaudeProxy(req, res, {
   // are never handed to a third-party platform.
   const guestDevice = isGuestDevice(device);
   let relayPrefix = null;
+  if (geminiBridge && !guestDevice) {
+    const bridged = await geminiBridge.intercept(req, res, { device, path: upstreamPath });
+    if (bridged.handled) return;
+    relayPrefix = bridged.prefix;
+  }
   if (relay && upstreamPath === '/v1/messages' && !guestDevice) {
-    const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath });
+    const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath, prefix: relayPrefix });
     if (relayed.handled) return;
     relayPrefix = relayed.prefix;
   }
