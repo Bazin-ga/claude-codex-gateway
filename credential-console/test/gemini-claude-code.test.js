@@ -11,6 +11,7 @@ import {
   anthropicToGemini,
   createAnthropicStream,
   geminiSchema,
+  geminiModelForEffort,
   geminiModelId,
   geminiToAnthropicMessage,
   isGeminiModelName,
@@ -26,6 +27,23 @@ test('only gemini-* model names are taken off the Claude route', () => {
   assert.equal(isGeminiModelName('gemini-4-neon-high[1m]'), true);
   assert.equal(geminiModelId('gemini-4-neon-high[1m]'), 'gemini-4-neon-high');
   assert.equal(isGeminiModelName('gemini-4-neon-high[1m] '), false);
+});
+
+test('a Gemini model named without its thinking level takes it from the effort Claude Code sends', () => {
+  const models = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh',
+    'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high', 'gemini-3-flash'].map((id) => ({ id }));
+  assert.equal(geminiModelForEffort('gemini-4-neon', 'low', models), 'gemini-4-neon-low');
+  assert.equal(geminiModelForEffort('gemini-4-neon', 'xhigh', models), 'gemini-4-neon-xhigh');
+  assert.equal(geminiModelForEffort('gemini-4-neon', 'max', models), 'gemini-4-neon-xhigh');
+  assert.equal(geminiModelForEffort('gemini-4-neon', undefined, models), 'gemini-4-neon-high');
+  // A level the model lacks falls to the highest one below it.
+  assert.equal(geminiModelForEffort('gemini-4-carbon', 'xhigh', models), 'gemini-4-carbon-high');
+  assert.equal(geminiModelForEffort('gemini-4-carbon', 'max', models), 'gemini-4-carbon-high');
+  // Spelled-out levels, models without levels and unknown names are left alone.
+  assert.equal(geminiModelForEffort('gemini-4-neon-low', 'xhigh', models), 'gemini-4-neon-low');
+  assert.equal(geminiModelForEffort('gemini-3-flash', 'xhigh', models), 'gemini-3-flash');
+  assert.equal(geminiModelForEffort('gemini-pro', 'xhigh', models), 'gemini-pro');
+  assert.equal(geminiModelForEffort('gemini-4-neon', 'xhigh', null), 'gemini-4-neon');
 });
 
 test('tool schemas are reduced to what Gemini accepts', () => {
@@ -171,7 +189,10 @@ async function bridgeConsole(t) {
     const target = String(url);
     if (target.includes('manifest')) return new Response('version: 2.40.0\n');
     if (target.endsWith(':fetchAvailableModels')) {
-      return Response.json({ models: { 'gemini-4-neon-high': {}, 'gemini-3.8-flash-high': {} }, defaultAgentModelId: 'gemini-4-neon-high' });
+      return Response.json({
+        models: { 'gemini-4-neon-low': {}, 'gemini-4-neon-high': {}, 'gemini-4-neon-xhigh': {}, 'gemini-3.8-flash-low': {}, 'gemini-3.8-flash-high': {} },
+        defaultAgentModelId: 'gemini-4-neon-high',
+      });
     }
     const body = JSON.parse(init.body);
     googleCalls.push({ url: target, body });
@@ -275,5 +296,24 @@ test('a family name resolves, and count_tokens for a Gemini model is answered he
   assert.equal((await marked.json()).model, 'gemini-4-neon-high[1m]');
   const counted = await app.call({ model: 'gemini-pro', messages: [{ role: 'user', content: 'hello there' }] }, '/claude/v1/messages/count_tokens');
   assert.ok((await counted.json()).input_tokens > 0);
+  assert.equal(app.anthropicCalls.length, 0);
+});
+
+test('the effort Claude Code sends picks the thinking level of a bare Gemini model name', async (t) => {
+  const app = await bridgeConsole(t);
+  const ask = (model, effort) => app.call({
+    model, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }],
+    ...(effort ? { thinking: { type: 'adaptive' }, output_config: { effort } } : {}),
+  });
+  for (const [model, effort, expected] of [
+    ['gemini-4-neon[1m]', 'xhigh', 'gemini-4-neon-xhigh'],
+    ['gemini-4-neon', 'low', 'gemini-4-neon-low'],
+    ['gemini-4-neon', null, 'gemini-4-neon-high'],
+    ['gemini-3.8-flash', 'max', 'gemini-3.8-flash-high'],
+  ]) {
+    const response = await ask(model, effort);
+    assert.equal(response.status, 200, `${model} ${effort}`);
+    assert.equal(app.googleCalls.at(-1).body.model, expected, `${model} ${effort}`);
+  }
   assert.equal(app.anthropicCalls.length, 0);
 });
