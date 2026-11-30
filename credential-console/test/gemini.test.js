@@ -51,6 +51,22 @@ test('a public model name is sent to the newest subscription model of its family
   assert.equal(resolveGeminiModel('gemini-2.5-pro', null), 'gemini-2.5-pro');
 });
 
+test('with only Gemini 4 code names, pro goes to the backend default agent model', () => {
+  const codenames = [
+    { id: 'gemini-3.8-flash-high' },
+    { id: 'gemini-3.5-flash-lite' },
+    { id: 'gemini-4-argon-high' },
+    { id: 'gemini-4-hydrogen-high', isDefault: true },
+    { id: 'claude-opus-5-5-high' },
+  ];
+  assert.equal(resolveGeminiModel('gemini-3.1-pro-preview-customtools', codenames), 'gemini-4-hydrogen-high');
+  assert.equal(resolveGeminiModel('gemini-2.5-flash', codenames), 'gemini-3.8-flash-high');
+  assert.equal(resolveGeminiModel('gemini-2.5-flash-lite', codenames), 'gemini-3.5-flash-lite');
+  // No default named: the newest model that is neither flash nor lite.
+  const undeclared = codenames.map(({ id }) => ({ id }));
+  assert.equal(resolveGeminiModel('gemini-2.5-pro', undeclared), 'gemini-4-argon-high');
+});
+
 test('Gemini usage is metered with thinking as output and cached reads apart', () => {
   assert.deepEqual(geminiUsageSnapshot({
     promptTokenCount: 120, cachedContentTokenCount: 100, candidatesTokenCount: 7, thoughtsTokenCount: 30,
