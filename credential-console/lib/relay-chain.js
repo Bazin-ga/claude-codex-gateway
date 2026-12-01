@@ -253,11 +253,28 @@ export function relayRequestOnlyStatus(status) {
 }
 
 // "quota" and "额度" alone are also how a rate limit is worded.
-const BALANCE_REFUSAL = /insufficient|balance|billing|arrears|quota (?:is )?not enough|exceeded your current quota|余额|欠费|额度(?:不足|已用尽|已耗尽|已用完)/i;
+const BALANCE_REFUSAL = /insufficient|balance|billing|arrears|overdue|in good standing|quota (?:is )?not enough|exceeded your current quota|余额|欠费|额度(?:不足|已用尽|已耗尽|已用完)/i;
+
+/**
+ * A 400 is about the request, except when it speaks of the account behind
+ * the source. A platform that resells another's model passes its supplier's
+ * refusal on as it came: Alibaba Model Studio answers an account in arrears
+ * with `400 InvalidParameter: Access denied, please make sure your account
+ * is in good standing`, to every turn, until someone pays. Narrower than
+ * BALANCE_REFUSAL, since a 400 speaks of the request's own tokens and limits.
+ */
+const ACCOUNT_REFUSAL = /in good standing|overdue|arrear|account (?:is |has been )?(?:suspended|disabled|frozen|deactivated)|insufficient (?:account )?balance|欠费|余额不足|账户?(?:已)?(?:停用|冻结)/i;
+
+/** Whether a 400 is the source refusing for its account, not for the request. */
+export function relayAccountRefusal(status, text) {
+  return status === 400 && ACCOUNT_REFUSAL.test(text ?? '');
+}
 
 /** Whether a refusal is the source saying its account is out of money. */
 export function relayBalanceRefusal(status, text) {
-  return status === 402 || ([401, 403, 429].includes(status) && BALANCE_REFUSAL.test(text ?? ''));
+  return status === 402
+    || ([401, 403, 429].includes(status) && BALANCE_REFUSAL.test(text ?? ''))
+    || relayAccountRefusal(status, text);
 }
 
 /**

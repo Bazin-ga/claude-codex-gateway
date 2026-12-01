@@ -23,6 +23,7 @@ import { RELAY_ACCOUNT_ID, RELAY_PROXY_PREFIX, relayBaseUrl } from './relay.js';
 import {
   createRelaySourceHealth,
   planRelaySources,
+  relayAccountRefusal,
   relayBalanceRefusal,
   relayChainFor,
   relayFailoverStatus,
@@ -589,12 +590,13 @@ export function createRelay({
       const responseHeaders = { 'Content-Type': contentType, 'Cache-Control': 'no-store' };
       if (refusal) {
         const status = upstreamResponse.status;
-        const elsewhere = relayFailoverStatus(status);
+        const refusalText = refusal.subarray(0, 4096).toString('utf8');
+        const elsewhere = relayFailoverStatus(status) || relayAccountRefusal(status, refusalText);
         if (elsewhere && relayRequestOnlyStatus(status)) {
           // Not served here, whatever else is: the source is not rested for it.
           if (chain) log('relay_proxy_source_skipped', { device_id: device.id, model, source: candidate.alias, status, failover: more });
         } else if (elsewhere) {
-          const balance = relayBalanceRefusal(status, refusal.subarray(0, 4096).toString('utf8'));
+          const balance = relayBalanceRefusal(status, refusalText);
           failed({ status, reason: balance ? 'balance' : 'status', balance });
         }
         record({ ...metricBase, statusCode: status, outcome: 'upstream_error', ttfbMs, responseBytes: refusal.length });
