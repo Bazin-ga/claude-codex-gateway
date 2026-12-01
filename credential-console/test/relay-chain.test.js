@@ -18,6 +18,7 @@ import {
   parseRelayChainInput,
   parseRelaySourceInput,
   planRelaySources,
+  relayAccountRefusal,
   relayBalanceRefusal,
   relayFailoverStatus,
   relayRequestOnlyStatus,
@@ -594,6 +595,25 @@ test('a source that says it is out of money rests ten minutes; with no source le
   assert.equal(metrics.at(-1).outcome, 'rejected');
 });
 
+test('a source refusing with a 400 for its account in arrears is rested ten minutes and the turn goes on', { timeout: 20_000 }, async (t) => {
+  const { first, second, state, metrics, turn, relay, sourceId } = await chainRelay(t, { sources: ['first', 'second'] });
+  first.answer = (req, res) => answerJson(res, 400, {
+    error: { message: 'InvalidParameter: Access denied, please make sure your account is in good standing.' },
+  });
+  const moved = await turn();
+  assert.equal(moved.status, 200);
+  assert.equal((await moved.json()).choices[0].message.content, 'hi');
+  assert.deepEqual(attempts(metrics), ['relay:first 400 upstream_error', 'relay:second 200 completed']);
+  const standing = relay.sourceStates().get(sourceId('first'));
+  assert.equal(standing.cooling_until_ms, state.clock + 600_000);
+  assert.equal(standing.last_failure.balance, true);
+
+  // While it rests the next turns do not touch it.
+  await (await turn()).text();
+  assert.equal(first.seen.length, 1);
+  assert.equal(second.seen.length, 2);
+});
+
 test('a stream that has not begun in time is given up on while another source can take it', { timeout: 30_000 }, async (t) => {
   const { first, second, metrics, post } = await chainRelay(t, {
     sources: [{ use: 'first', with: { first_byte_timeout_s: 5 } }, 'second'],
@@ -699,6 +719,20 @@ test('a source that does not serve an endpoint passes the turn on without being 
   assert.equal(relayRequestOnlyStatus(405), true);
   assert.equal(relayFailoverStatus(405), true);
   assert.equal(relayRequestOnlyStatus(429), false);
+});
+
+test('a 400 that speaks of the account behind the source is the source\'s, not the request\'s', () => {
+  const overdue = '{"error":{"message":"InvalidParameter: Access denied, please make sure your account is in good standing. https://help.aliyun.com/zh/model-studio/error-code#overdue-payment"}}';
+  assert.equal(relayAccountRefusal(400, overdue), true);
+  assert.equal(relayBalanceRefusal(400, overdue), true, 'it rests as long as an empty balance');
+  assert.equal(relayAccountRefusal(400, '{"error":"Arrearage: 账户已欠费"}'), true);
+  assert.equal(relayAccountRefusal(400, 'Your account has been suspended'), true);
+  assert.equal(relayAccountRefusal(400, '{"error":{"message":"max_tokens is too large"}}'), false);
+  assert.equal(relayAccountRefusal(400, 'prompt is too long: insufficient context window'), false);
+  assert.equal(relayAccountRefusal(400, 'The `content[].thinking` in the thinking mode must be passed back to the API.'), false);
+  assert.equal(relayAccountRefusal(400, 'invalid billing_mode parameter'), false);
+  assert.equal(relayAccountRefusal(403, overdue), false, 'only a 400 needs the words to fail over');
+  assert.equal(relayBalanceRefusal(403, overdue), true);
 });
 
 test('a rate limit that speaks of quota is not taken for an empty balance', () => {
