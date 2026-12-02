@@ -26,6 +26,7 @@ import {
   isTermsOfServiceBan,
   refreshHubVersion,
 } from './gemini-oauth.js';
+import { GeminiGuard, isQuotaRefusal } from './gemini-guard.js';
 
 /**
  * The Gemini data proxy: the public Gemini API in, a Google AI Pro / Ultra
@@ -344,6 +345,8 @@ export async function handleGeminiProxy(req, res, {
   store,
   tokens,
   models,
+  // Per-account limits (gemini-guard.js). One shared instance per console.
+  guard = new GeminiGuard(),
   upstreamBaseUrl = GEMINI_UPSTREAM_BASE_URL,
   requestMetrics = null,
   fetchImpl = fetch,
@@ -579,9 +582,30 @@ export async function handleGeminiProxy(req, res, {
   await refreshHubVersion({ fetchImpl });
 
   if (route.kind === 'countTokens') {
-    await countTokens(res, { parsed, model, credential, upstreamBaseUrl, fetchImpl });
+    countTokens(res, { parsed });
     return;
   }
+
+  // Ahead of anything reaching Google: the account's own limits. A refused
+  // turn is answered here with a 429 and never seen upstream.
+  const quota = models.peek(account.id)?.models?.find((entry) => entry.id === model);
+  const clientWaiting = new AbortController();
+  res.once('close', () => clientWaiting.abort());
+  const admission = await guard.admit(account.id, model, {
+    settings: account.gemini_guard,
+    remainingFraction: quota?.remainingFraction ?? null,
+    signal: clientWaiting.signal,
+  });
+  if (!admission.ok) {
+    log('gemini_proxy_guard_refused', { account_id: account.id, device_id: device.id, model, code: admission.code });
+    record({ statusCode: 429, outcome: 'rejected', model, stream: streaming, requestBytes: requestBody.length });
+    if (!res.destroyed) {
+      sendGoogleError(res, 429, admission.message, { 'Retry-After': String(admission.retryAfterSeconds), 'x-gateway-limit': admission.code });
+    }
+    return;
+  }
+  res.once('close', admission.release);
+  res.once('finish', admission.release);
 
   const startedAtMs = now();
   const startedAtMonotonic = performance.now();
@@ -652,6 +676,10 @@ export async function handleGeminiProxy(req, res, {
     });
     if (isTermsOfServiceBan(upstreamResponse.status, message)) {
       store.updateAccountHealth?.(account.id, { success: false, error: 'Google has disabled Antigravity for this account (terms of service)' }).catch(() => {});
+    } else if (upstreamResponse.status === 429 && isQuotaRefusal(429, message)) {
+      // Held here until Google's reset, so a client's retries stop at the gateway.
+      const heldMs = guard.noteQuotaRefusal(account.id, model, message);
+      log('gemini_proxy_quota_cooldown', { account_id: account.id, model, held_seconds: Math.round(heldMs / 1000) });
     }
     record({ ...metricBase, statusCode: upstreamResponse.status, outcome: 'upstream_error', ttfbMs, responseBytes: body.length });
     if (res.destroyed) return;
@@ -792,30 +820,11 @@ export async function relayGeminiStream(res, upstreamResponse, { clientGone, onD
 }
 
 /**
- * countTokens is advisory — clients use it to decide when to compact — so a
- * refusal upstream is answered with an estimate rather than an error that
- * would stop the client.
+ * countTokens is advisory — clients use it to decide when to compact — and
+ * is answered here, never upstream: it is traffic no Antigravity client
+ * sends, on the account's name, for a number an estimate serves as well.
  */
-async function countTokens(res, { parsed, model, credential, upstreamBaseUrl, fetchImpl }) {
+function countTokens(res, { parsed }) {
   const contents = parsed.contents ?? parsed.generateContentRequest?.contents ?? [];
-  try {
-    const response = await fetchImpl(`${upstreamBaseUrl.replace(/\/$/, '')}/v1internal:countTokens`, {
-      method: 'POST',
-      headers: geminiUpstreamHeaders(credential.accessToken),
-      body: JSON.stringify({ request: { model: `models/${model}`, contents } }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (response.ok) {
-      const body = await response.json();
-      if (Number.isSafeInteger(body?.totalTokens)) {
-        sendJson(res, 200, { totalTokens: body.totalTokens });
-        return;
-      }
-    } else {
-      await response.body?.cancel().catch(() => {});
-    }
-  } catch {
-    // Estimated below.
-  }
   sendJson(res, 200, { totalTokens: Math.ceil(JSON.stringify(contents).length / 4) });
 }

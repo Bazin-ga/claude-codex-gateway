@@ -166,7 +166,7 @@ test('streamed Gemini chunks become the Messages event sequence Claude Code read
   assert.equal(events[9].data.usage.output_tokens, 2);
 });
 
-async function bridgeConsole(t) {
+async function bridgeConsole(t, { enabled = true } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'gemini-bridge-'));
   const store = await new CredentialStore(home, { allowKeyInit: true }).init();
   const claude = await store.addAccount({ provider: 'claude', alias: 'claude-1', emailLabel: 'a@b.co', credential: { oauth_token: 'sk-ant-oat01-test' } });
@@ -224,6 +224,7 @@ async function bridgeConsole(t) {
     geminiFetchImpl: fetchImpl,
     geminiUpstreamBaseUrl: 'https://cloudcode.test',
     geminiTokens: { async credentialFor() { return { accessToken: 'at', projectId: 'proj-1' }; }, forget() {} },
+    geminiClaudeCodeEnabled: enabled,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -316,4 +317,22 @@ test('the effort Claude Code sends picks the thinking level of a bare Gemini mod
     assert.equal(app.googleCalls.at(-1).body.model, expected, `${model} ${effort}`);
   }
   assert.equal(app.anthropicCalls.length, 0);
+});
+
+test('by default a gemini-* turn on the Claude route is refused with the reason, and nothing reaches either upstream', async (t) => {
+  const app = await bridgeConsole(t, { enabled: false });
+  const refused = await app.call({ model: 'gemini-4-neon-high[1m]', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers.get('x-should-retry'), 'false');
+  const body = await refused.json();
+  assert.equal(body.error.type, 'permission_error');
+  assert.match(body.error.message, /已关闭在 Claude Code 里切换到 Gemini/);
+  assert.match(body.error.message, /Gemini CLI/);
+  const counted = await app.call({ model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] }, '/claude/v1/messages/count_tokens');
+  assert.equal(counted.status, 200);
+  // A Claude turn still goes to Anthropic as before.
+  const claude = await app.call({ model: 'claude-opus-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal(claude.status, 200);
+  assert.equal(app.googleCalls.length, 0);
+  assert.equal(app.anthropicCalls.length, 1);
 });

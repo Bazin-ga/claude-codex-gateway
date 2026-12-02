@@ -509,6 +509,11 @@ export function createGeminiBridge({
   requestMetrics = null,
   fetchImpl = fetch,
   now = Date.now,
+  // Off by default and off in production (2026-12-02, owner's decision): the
+  // first Antigravity account was suspended with Claude Code-shaped turns
+  // among its traffic, the shape reported as most visible to Google. A
+  // gemini-* turn on the Claude route is answered with the reason instead.
+  enabled = false,
 }) {
   const signatures = new SignatureCache({ now });
 
@@ -538,6 +543,17 @@ export function createGeminiBridge({
     if (prefix.aborted || res.destroyed || (!prefix.ended && req.destroyed)) return { handled: true, prefix: null };
     const requested = prefix.scanner.snapshot().model ?? prefix.model;
     if (!isGeminiModelName(requested)) return { handled: false, prefix };
+    if (!enabled) {
+      if (path === '/v1/messages/count_tokens') {
+        sendJson(res, 200, { input_tokens: 0 });
+      } else {
+        log('gemini_bridge_disabled', { device_id: device.id, model: requested });
+        sendAnthropicError(res, 403, '【网关限制】已关闭在 Claude Code 里切换到 Gemini：Google 会封禁带有 Claude Code 形态请求的 Antigravity 账号。请改用 Gemini CLI 或 Paseo 的 Gemini provider，并在这里用 /model 切回 Claude 模型。 / Gemini inside Claude Code is turned off on this gateway (Google suspends Antigravity accounts carrying Claude Code-shaped traffic). Use Gemini CLI or Paseo\'s Gemini provider, and /model back to a Claude model here.', { 'x-should-retry': 'false' });
+      }
+      // The body is left unread; the response above ends the exchange.
+      req.resume();
+      return { handled: true, prefix: null };
+    }
     await handle(req, res, { device, path, prefix, requested });
     return { handled: true, prefix: null };
   }
