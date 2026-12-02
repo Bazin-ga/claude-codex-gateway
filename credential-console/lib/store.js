@@ -1,3 +1,4 @@
+import { normalizeGeminiGuard, parseGeminiGuardInput } from './gemini-guard.js';
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   chmod,
@@ -339,6 +340,7 @@ export class CredentialStore {
       codex_auth: account.codex_auth ?? null,
       bedrock: account.bedrock ? { ...account.bedrock } : null,
       gemini: account.gemini ? { ...account.gemini } : null,
+      gemini_guard: account.provider === 'gemini' ? normalizeGeminiGuard(account.gemini_guard) : null,
       codex_guard: account.codex_guard ? { ...account.codex_guard } : null,
       codex_credit_guard: account.codex_credit_guard ? { ...account.codex_credit_guard } : null,
       claude_reserve: account.claude_reserve
@@ -2320,6 +2322,21 @@ export class CredentialStore {
       });
       await this.persist();
       return { ...flow, verifier: undefined, state_sha256: undefined };
+    });
+  }
+
+  /** An administrator's limits for one Gemini account (gemini-guard.js). */
+  async setGeminiGuard(id, input, { actor = null } = {}) {
+    return this.serialized(async () => {
+      const account = this.accountById(id);
+      if (!account) throw new Error('account not found');
+      if (account.provider !== 'gemini') throw new Error('account is not a Gemini account');
+      const next = parseGeminiGuardInput(input);
+      const previous = normalizeGeminiGuard(account.gemini_guard);
+      account.gemini_guard = { ...next, updated_at: nowIso(), updated_by: auditActor(actor) };
+      this.audit('gemini_guard_updated', { account_id: id, ...next, previous, actor: auditActor(actor) });
+      await this.persist();
+      return account;
     });
   }
 
