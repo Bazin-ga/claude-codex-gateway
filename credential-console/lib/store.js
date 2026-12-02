@@ -21,6 +21,7 @@ import { normalizeCodexGuard, parseCodexGuardInput } from './codex-model-guard.j
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
 import { normalizeClaudeReserve, parseClaudeReserveInput } from './claude-reserve.js';
 import { FAILOVER_MAX_BACKUPS, normalizeAccountFailover } from './account-failover.js';
+import { normalizeExpiringQuota, parseExpiringQuotaInput } from './expiring-quota.js';
 import { CODEX_API_KEY_AUTH, isCodexApiKeyAccount } from './codex-api-key.js';
 import { normalizeRelay, RELAY_MAX_ALLOWED_MODELS, relayBaseUrl, relayModelName } from './relay.js';
 import {
@@ -1553,6 +1554,11 @@ export class CredentialStore {
     toAccountId,
     returnAfterMs = null,
     reason = null,
+    // 'expiring' for a move to an account whose week is about to reset
+    // unused: returnAfterMs is then the end of the hold, and resetsAtMs the
+    // account's weekly reset. See expiring-quota.js.
+    kind = 'quota',
+    resetsAtMs = null,
   }) {
     return this.serialized(async () => {
       const device = this.#deviceRecord(deviceId);
@@ -1583,6 +1589,13 @@ export class CredentialStore {
         allowed_added: [...new Set([...(previous?.allowed_added ?? []), ...allowedAdded])],
         at: nowIso(),
         return_after: Number.isFinite(returnAfterMs) ? new Date(returnAfterMs).toISOString() : null,
+        ...(kind === 'expiring'
+          ? {
+            kind: 'expiring',
+            hold_until: Number.isFinite(returnAfterMs) ? new Date(returnAfterMs).toISOString() : null,
+            resets_at: Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null,
+          }
+          : {}),
       };
       this.audit('device_account_failover', this.#deviceAccountAudit({
         device,
@@ -1591,7 +1604,7 @@ export class CredentialStore {
         outcome: 'success',
         reason,
         allowedAdded,
-        actor: 'gateway:quota-failover',
+        actor: kind === 'expiring' ? 'gateway:expiring-quota' : 'gateway:quota-failover',
       }));
       try {
         await this.persist();
@@ -1643,6 +1656,62 @@ export class CredentialStore {
         throw error;
       }
       return { outcome: back ? 'success' : 'cleared' };
+    });
+  }
+
+  /**
+   * The console-wide expiring-quota settings, normalized. Read on every
+   * request that might fail over; see expiring-quota.js.
+   */
+  expiringQuotaSettings() {
+    return normalizeExpiringQuota(this.state.expiring_quota);
+  }
+
+  /** Change the expiring-quota settings from the console's form. */
+  async setExpiringQuota({ enabled, windowHours, startPercent, endPercent, holdHours, actor = null }) {
+    return this.serialized(async () => {
+      const parsed = parseExpiringQuotaInput({ enabled, windowHours, startPercent, endPercent, holdHours });
+      const previous = normalizeExpiringQuota(this.state.expiring_quota);
+      this.state.expiring_quota = {
+        ...previous,
+        ...parsed,
+        updated_at: nowIso(),
+        updated_by: auditActor(actor),
+      };
+      this.audit('expiring_quota_updated', {
+        ...parsed,
+        previous_enabled: previous.enabled,
+        actor: this.state.expiring_quota.updated_by,
+      });
+      await this.persist();
+      return normalizeExpiringQuota(this.state.expiring_quota);
+    });
+  }
+
+  /**
+   * Leave an account out of expiring quota, or take it back in. An excluded
+   * account is never moved to for it; its own devices still move off it.
+   */
+  async setExpiringQuotaExclusion(accountId, { excluded, actor = null }) {
+    return this.serialized(async () => {
+      const account = this.accountById(accountId);
+      if (!account) throw new Error('account not found');
+      const previous = normalizeExpiringQuota(this.state.expiring_quota);
+      const ids = previous.excluded_account_ids.filter((id) => id !== accountId && this.accountById(id));
+      if (excluded === true) ids.push(accountId);
+      this.state.expiring_quota = {
+        ...(this.state.expiring_quota ?? {}),
+        excluded_account_ids: ids,
+        updated_at: nowIso(),
+        updated_by: auditActor(actor),
+      };
+      this.audit('expiring_quota_exclusion_updated', {
+        account_id: accountId,
+        excluded: excluded === true,
+        actor: this.state.expiring_quota.updated_by,
+      });
+      await this.persist();
+      return normalizeExpiringQuota(this.state.expiring_quota);
     });
   }
 
