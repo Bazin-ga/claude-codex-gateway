@@ -1,3 +1,4 @@
+import { normalizeGeminiGuard } from './gemini-guard.js';
 import { APP_ASSET_URL } from './app-asset.js';
 import { GATEWAY_PROVIDERS } from './store.js';
 import { CODEX_RESET_QUOTA_CEILING, codexResetEligibility } from './codex-reset.js';
@@ -1286,6 +1287,32 @@ function accountFailoverSummary(account, accounts) {
   return policy.enabled
     ? `<div class="failover-summary"><span class="pill ok" data-i18n="failover-summary-on">Failover on</span><span>${chain}</span>${link}</div>`
     : `<div class="failover-summary"><span class="pill" data-i18n="failover-summary-off">Failover off</span>${link}</div>`;
+}
+
+/**
+ * A Gemini account's guard rails (gemini-guard.js): the four limits an
+ * administrator can change, and what the guard is holding right now.
+ */
+function geminiGuardControl(account, csrf) {
+  if (account.provider !== 'gemini') return '';
+  const guard = normalizeGeminiGuard(account.gemini_guard);
+  const live = account.gemini_guard_live ?? null;
+  const field = (name, key, label, min, max) => `<label><span data-i18n="${key}">${label}</span>
+        <input type="number" name="${name}" min="${min}" max="${max}" step="1" required value="${escapeHtml(guard[name])}">
+      </label>`;
+  return `<section class="acct-panel" data-gemini-guard="${escapeHtml(account.id)}">
+    <h3 data-i18n="gemini-guard-heading">Gemini guard rails</h3>
+    <p class="muted tiny" data-i18n="gemini-guard-help">Turns beyond these limits are refused by the gateway and never reach Google. They keep machine-shaped traffic (probes, sweeps, parallel bursts) off the account, the kind that got the first account suspended.</p>
+    <form method="post" action="/accounts/${encodeURIComponent(account.id)}/gemini-guard" class="acct-panel-form stack">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      ${field('concurrency', 'gemini-guard-concurrency', 'Turns at once', 1, 8)}
+      ${field('per_minute', 'gemini-guard-per-minute', 'Turns per minute', 1, 120)}
+      ${field('per_day', 'gemini-guard-per-day', 'Turns per day (UTC)', 1, 20000)}
+      ${field('reserve_percent', 'gemini-guard-reserve', 'Stop a model when its quota left is below (%)', 0, 90)}
+      <div><button type="submit" class="secondary" data-i18n="gemini-guard-save">Save guard rails</button></div>
+    </form>
+    ${live ? `<div class="muted tiny gemini-guard-live"><span data-i18n="gemini-guard-now">Now</span>: <span data-i18n="gemini-guard-active">in flight</span> ${escapeHtml(live.active)} · <span data-i18n="gemini-guard-last-minute">last minute</span> ${escapeHtml(live.last_minute)} · <span data-i18n="gemini-guard-today">today</span> ${escapeHtml(live.today)}/${escapeHtml(guard.per_day)}${(live.cooldowns ?? []).map((entry) => ` · <span data-i18n="gemini-guard-held">held</span> ${escapeHtml(entry.model)} ${untilHtml(entry.until, 'resets')}`).join('')}</div>` : ''}
+  </section>`;
 }
 
 /**
@@ -4235,6 +4262,7 @@ export function dashboardView({
           ${accountFailoverSummary(account, accounts)}
         </div>` : account.provider === 'gemini' ? `<div class="stack">
           <a class="button secondary" href="/accounts/${encodeURIComponent(account.id)}/gemini-authorization" data-i18n="gemini-authorization">Gemini authorization</a>
+          ${geminiGuardControl(account, csrf)}
         </div>` : `<div class="stack">
           ${isCodexApiKeyAccount(account)
             ? '<span class="muted tiny" data-i18n="codex-api-key-account">OpenAI API key · billed per token</span>'

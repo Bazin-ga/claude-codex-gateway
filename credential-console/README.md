@@ -405,7 +405,35 @@ needs `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` and
 (`"extends": "acp", "command": ["gemini", "--acp"]`). The gateway URL defaults to
 `<public url>/gemini`; `CREDENTIAL_CONSOLE_GEMINI_GATEWAY_URL` overrides it.
 
+### Guard rails (since 2026-12-02)
+
+The first Antigravity account was suspended by Google on 2026-12-01 after
+machine-shaped traffic: a probe hitting five models every half hour around the
+clock, and a parallel sweep that ran its quota to zero and kept hitting it.
+Every Gemini account now carries limits (`lib/gemini-guard.js`), editable on
+its card under Account settings → Gemini guard rails:
+
+| Setting | Default |
+| --- | --- |
+| Turns at once (more wait up to 30 s, then are refused) | 2 |
+| Turns per minute | 12 |
+| Turns per day (UTC) | 600 |
+| Stop a model when its quota left is below | 20% |
+
+After Google refuses a model for quota, that model is held on that account
+until the reset Google announced. Every refusal is a local 429 with
+`Retry-After`, an `x-gateway-limit` header naming the limit, and a message in
+Chinese and English saying which limit and when to retry. `countTokens` is
+always estimated locally and never sent upstream. Counters live in memory.
+
 ### Gemini inside a Claude Code session
+
+**Turned off (2026-12-02).** Claude Code-shaped traffic is reported as what
+Google flags most, so a `gemini-*` turn on the Claude route is answered with
+a 403 explaining that and pointing to Gemini CLI / Paseo; count_tokens is
+answered locally; nothing reaches Google or Anthropic. The bridge below stays
+in the code behind `geminiClaudeCodeEnabled` (tests only).
+
 
 A Claude Code session on the `/claude` route can switch to Gemini and back
 with `/model`: `/model gemini-4-neon-high[1m]` (any `gemini-*` name; family names
