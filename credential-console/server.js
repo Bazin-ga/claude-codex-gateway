@@ -34,6 +34,7 @@ import { OPENAI_LONG_CONTEXT_ABOVE, summarizeApiSpend } from './lib/openai-api-p
 import { BEDROCK_PROXY_PREFIX, handleBedrockProxy } from './lib/bedrock-proxy.js';
 import { GEMINI_PROXY_PREFIX, GeminiModelCache, handleGeminiProxy } from './lib/gemini-proxy.js';
 import { createGeminiBridge } from './lib/gemini-anthropic.js';
+import { GeminiGuard } from './lib/gemini-guard.js';
 import {
   GEMINI_UPSTREAM_BASE_URL,
   GeminiTokenCache,
@@ -486,7 +487,10 @@ export async function createCredentialConsole(options = {}) {
   const geminiModels = new GeminiModelCache({ tokens: geminiTokens, fetchImpl: geminiFetch, baseUrl: geminiUpstreamBaseUrl });
   // `/model gemini-...` inside a Claude Code session: the Claude route hands
   // such a turn to this bridge, which answers it on a Gemini account.
+  const geminiGuard = options.geminiGuard ?? new GeminiGuard();
   const geminiBridge = createGeminiBridge({
+    // Off unless a caller asks (tests do); see gemini-anthropic.js.
+    enabled: options.geminiClaudeCodeEnabled === true,
     store,
     tokens: geminiTokens,
     models: geminiModels,
@@ -1151,6 +1155,11 @@ export async function createCredentialConsole(options = {}) {
           ? { ...account.failover, backup_account_ids: [...(account.failover.backup_account_ids ?? [])] }
           : null,
         restriction: account.restriction ? { ...account.restriction } : null,
+        gemini: account.gemini ? { ...account.gemini } : null,
+        gemini_guard: account.gemini_guard ? { ...account.gemini_guard } : null,
+        // What the guard is holding right now, read from the same instance
+        // that admits turns.
+        gemini_guard_live: account.provider === 'gemini' ? geminiGuard.snapshot(account.id) : null,
         active_devices: account.active_devices,
       };
       const polledUsage = usageMonitor.snapshotForAccount(account.id);
@@ -1844,6 +1853,7 @@ export async function createCredentialConsole(options = {}) {
     if (path.startsWith(`${GEMINI_PROXY_PREFIX}/`)) {
       await handleGeminiProxy(req, res, {
         store,
+        guard: geminiGuard,
         tokens: geminiTokens,
         models: geminiModels,
         upstreamBaseUrl: geminiUpstreamBaseUrl,
@@ -3550,6 +3560,24 @@ export async function createCredentialConsole(options = {}) {
           actor: actorFor(session),
         });
         redirect(res, `/#account-${encodeURIComponent(claudeReserveParams.id)}`);
+      } catch (error) {
+        redirect(res, `/?error=${encodeURIComponent(error.message)}`);
+      }
+      return;
+    }
+
+    const geminiGuardParams = routeMatch(path, '/accounts/:id/gemini-guard');
+    if (req.method === 'POST' && geminiGuardParams) {
+      const session = requireSession(req, res);
+      if (!session) return;
+      const form = await readForm(req).catch(() => ({}));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused', 'Invalid CSRF token.', { error: true, openMode }));
+        return;
+      }
+      try {
+        await store.setGeminiGuard(geminiGuardParams.id, form, { actor: actorFor(session) });
+        redirect(res, `/#account-${encodeURIComponent(geminiGuardParams.id)}`);
       } catch (error) {
         redirect(res, `/?error=${encodeURIComponent(error.message)}`);
       }

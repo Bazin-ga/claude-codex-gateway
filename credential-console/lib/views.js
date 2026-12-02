@@ -1,3 +1,4 @@
+import { normalizeGeminiGuard } from './gemini-guard.js';
 import { APP_ASSET_URL } from './app-asset.js';
 import { GATEWAY_PROVIDERS } from './store.js';
 import { CODEX_RESET_QUOTA_CEILING, codexResetEligibility } from './codex-reset.js';
@@ -1437,6 +1438,32 @@ function accountRestrictionControl(account, machines, csrf) {
  * itself, since there is nothing else to name it by. Only machines holding a
  * Claude credential are offered: nothing else could ever reach this account.
  */
+/**
+ * A Gemini account's guard rails (gemini-guard.js): the four limits an
+ * administrator can change, and what the guard is holding right now.
+ */
+function geminiGuardControl(account, csrf) {
+  if (account.provider !== 'gemini') return '';
+  const guard = normalizeGeminiGuard(account.gemini_guard);
+  const live = account.gemini_guard_live ?? null;
+  const field = (name, key, label, min, max) => `<label><span data-i18n="${key}">${label}</span>
+        <input type="number" name="${name}" min="${min}" max="${max}" step="1" required value="${escapeHtml(guard[name])}">
+      </label>`;
+  return `<section class="acct-panel" data-gemini-guard="${escapeHtml(account.id)}">
+    <h3 data-i18n="gemini-guard-heading">Gemini guard rails</h3>
+    <p class="muted tiny" data-i18n="gemini-guard-help">Turns beyond these limits are refused by the gateway and never reach Google. They keep machine-shaped traffic (probes, sweeps, parallel bursts) off the account, the kind that got the first account suspended.</p>
+    <form method="post" action="/accounts/${encodeURIComponent(account.id)}/gemini-guard" class="acct-panel-form stack">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      ${field('concurrency', 'gemini-guard-concurrency', 'Turns at once', 1, 8)}
+      ${field('per_minute', 'gemini-guard-per-minute', 'Turns per minute', 1, 120)}
+      ${field('per_day', 'gemini-guard-per-day', 'Turns per day (UTC)', 1, 20000)}
+      ${field('reserve_percent', 'gemini-guard-reserve', 'Stop a model when its quota left is below (%)', 0, 90)}
+      <div><button type="submit" class="secondary" data-i18n="gemini-guard-save">Save guard rails</button></div>
+    </form>
+    ${live ? `<div class="muted tiny gemini-guard-live"><span data-i18n="gemini-guard-now">Now</span>: <span data-i18n="gemini-guard-active">in flight</span> ${escapeHtml(live.active)} · <span data-i18n="gemini-guard-last-minute">last minute</span> ${escapeHtml(live.last_minute)} · <span data-i18n="gemini-guard-today">today</span> ${escapeHtml(live.today)}/${escapeHtml(guard.per_day)}${(live.cooldowns ?? []).map((entry) => ` · <span data-i18n="gemini-guard-held">held</span> ${escapeHtml(entry.model)} ${untilHtml(entry.until, 'resets')}`).join('')}</div>` : ''}
+  </section>`;
+}
+
 function claudeReserveControl(account, machines, accounts, csrf) {
   if (account.provider !== 'claude') return '';
   const reserve = normalizeClaudeReserve(account.claude_reserve);
@@ -4618,7 +4645,7 @@ export function dashboardView({
       <details class="acct-settings" data-persist-details="account-settings-${escapeHtml(account.id)}">
         <summary data-i18n="account-settings">Account settings</summary>
         <div class="acct-panels">
-          <div class="acct-panels-main">${accountRestrictionControl(account, machines, csrf)}${claudeReserveControl(account, machines, accounts, csrf)}</div>
+          <div class="acct-panels-main">${accountRestrictionControl(account, machines, csrf)}${claudeReserveControl(account, machines, accounts, csrf)}${geminiGuardControl(account, csrf)}</div>
           <div class="acct-panels-side">
           ${codexControls ? `<section class="acct-panel"><h3 data-i18n="codex-panel-heading">Codex quota controls</h3><div class="stack">${codexControls}</div></section>` : ''}
           ${claudeControls ? `<section class="acct-panel"><h3 data-i18n="claude-panel-heading">Claude limit reset</h3><div class="stack">${claudeControls}</div></section>` : ''}
