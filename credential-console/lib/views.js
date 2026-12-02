@@ -9,6 +9,7 @@ import {
 } from './codex-model-guard.js';
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
 import { FAILOVER_MAX_BACKUPS, normalizeAccountFailover } from './account-failover.js';
+import { expiringQuotaStatus, isExpiringMove, normalizeExpiringQuota } from './expiring-quota.js';
 import { PAGE_CONTENT_END, PAGE_CONTENT_START, escapeHtml } from './http.js';
 import { MODEL_BLOCK_MAX_MESSAGE_CHARS } from './model-block-rules.js';
 import { bedrockExampleModel } from './bedrock-models.js';
@@ -253,6 +254,7 @@ pre { background: #111a17; color: #e9f2ed; border-radius: 12px; padding: 16px; o
 .api-spend-list small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .guard-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 4px; }
 .guard-toggle, .guard-threshold { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+.guard-toggle input[type="checkbox"] { width: auto; margin-top: 0; }
 .guard-threshold input { width: 62px; }
 .guard-form .muted.tiny { flex-basis: 100%; }
 .block-rule { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: var(--card); }
@@ -5820,7 +5822,7 @@ function failoverDevicesTable(devices, accounts, csrf) {
     return `<tr>
       <td><strong>${escapeHtml(device.name)}</strong></td>
       <td class="muted">${escapeHtml(device.member_label || '—')}</td>
-      <td>${escapeHtml(home?.alias ?? marker.home_account_id)} <span class="chain-arrow">→</span> <strong>${escapeHtml(current?.alias ?? device.selected_account_id ?? '—')}</strong></td>
+      <td>${escapeHtml(home?.alias ?? marker.home_account_id)} <span class="chain-arrow">→</span> <strong>${escapeHtml(current?.alias ?? device.selected_account_id ?? '—')}</strong>${isExpiringMove(marker) ? ' <span class="pill moved" data-i18n="expiring-move-pill">Expiring quota</span>' : ''}</td>
       <td>${timeHtml(marker.at)}</td>
       <td>${marker.return_after ? untilHtml(marker.return_after, 'returns') : '—'}</td>
       <td><form method="post" action="/admin/failover/devices/${encodeURIComponent(device.id)}/failback" class="inline">
@@ -5893,10 +5895,99 @@ function failoverSection({ accounts, devices, csrf }) {
   </article>`;
 }
 
+const EXPIRING_REASONS = Object.freeze({
+  excluded: 'Excluded',
+  no_reading: 'No weekly reading',
+  not_yet: 'Not in the window yet',
+  below_line: 'Under the line',
+  five_hour_used_up: '5-hour window used up',
+});
+
+/**
+ * Use expiring quota first: the settings, and where each account in its window
+ * stands against the line right now — judged by the same function the gateway
+ * routes by, on the same merged reading.
+ */
+function expiringQuotaSection({ accounts, devices, settings, csrf }) {
+  const policy = normalizeExpiringQuota(settings);
+  const drawn = new Map();
+  for (const device of devices) {
+    if (isExpiringMove(device.account_failover)) {
+      drawn.set(device.selected_account_id, (drawn.get(device.selected_account_id) ?? 0) + 1);
+    }
+  }
+  const now = Date.now();
+  const rows = [];
+  let outside = 0;
+  for (const account of accounts) {
+    const status = expiringQuotaStatus(account, account.usage, policy, now);
+    const moved = drawn.get(account.id) ?? 0;
+    // Only accounts with something to say: in the window, excluded, or still
+    // holding devices. The rest are a count, so a large console stays short.
+    if (!moved && (status.reason === 'not_yet' || status.reason === 'no_reading')) {
+      outside += 1;
+      continue;
+    }
+    const state = status.qualifies
+      ? '<span class="pill ok" data-i18n="expiring-state-on">Used first</span>'
+      : `<span class="pill${status.reason === 'excluded' ? '' : ' low'}" data-i18n="expiring-reason-${escapeHtml(status.reason)}">${escapeHtml(EXPIRING_REASONS[status.reason] ?? status.reason)}</span>`;
+    const excluded = status.reason === 'excluded';
+    rows.push(`<tr id="expiring-${encodeURIComponent(account.id)}">
+      <td><strong>${escapeHtml(account.alias)}</strong> <span class="muted tiny">${escapeHtml(account.provider === 'codex' ? 'Codex' : 'Claude')}</span></td>
+      <td>${status.remaining_percent === null ? '—' : `${escapeHtml(String(status.remaining_percent))}%`}</td>
+      <td>${status.resets_at_ms ? untilHtml(status.resets_at_ms, 'resets') : '—'}</td>
+      <td>${status.threshold_percent === null ? '—' : `≥ ${escapeHtml(String(status.threshold_percent))}%`}</td>
+      <td>${state}${moved ? ` <span class="pill moved">${moved} <span data-i18n="expiring-devices-drawn">device(s) here</span></span>` : ''}</td>
+      <td><form method="post" action="/admin/expiring-quota/accounts/${encodeURIComponent(account.id)}" class="inline">
+        <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+        <button type="submit" name="op" value="${excluded ? 'include' : 'exclude'}" class="secondary tiny" data-i18n="${excluded ? 'expiring-include' : 'expiring-exclude'}">${excluded ? 'Include again' : 'Exclude'}</button>
+      </form></td>
+    </tr>`);
+  }
+  const table = rows.length
+    ? `<div class="table-wrap"><table>
+      <thead><tr>
+        <th scope="col" data-i18n="expiring-col-account">Account</th>
+        <th scope="col" data-i18n="expiring-col-left">Week left</th>
+        <th scope="col" data-i18n="expiring-col-reset">Weekly reset</th>
+        <th scope="col" data-i18n="expiring-col-line">Line now</th>
+        <th scope="col" data-i18n="expiring-col-state">State</th>
+        <th scope="col"><span class="visually-hidden" data-i18n="failover-col-action">Action</span></th>
+      </tr></thead>
+      <tbody>${rows.join('')}</tbody>
+    </table></div>`
+    : '';
+  const field = (name, label, max, step) => `<label><span data-i18n="expiring-field-${name}">${label}</span>
+      <input type="number" name="${name}" required min="0" max="${max}" step="${step}" value="${escapeHtml(String(policy[name]))}">
+    </label>`;
+  return `<article class="card stack" id="expiring-quota">
+    <div>
+      <h2 data-i18n="expiring-heading">Use expiring quota first</h2>
+      <p class="muted" data-i18n="expiring-intro">An account close to its weekly reset with much of its week unused draws the devices whose failover chain names it, so that quota is spent instead of lost at the reset. The devices move back by themselves.</p>
+      <p class="muted tiny" data-i18n="expiring-rules">Within the window before the weekly reset, an account counts while the share of its week left is at least a line that falls evenly from the starting threshold to the threshold at the reset. A device moved for it stays for the hold even if the account dips under the line meanwhile; after that it stays only while the account is still over the line. The reset, or the account running out, ends the stay at once. Excluded accounts are never moved to.</p>
+    </div>
+    <form method="post" action="/admin/expiring-quota" class="block-rule-form">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      <label class="guard-toggle wide"><input type="checkbox" name="enabled" value="1"${policy.enabled ? ' checked' : ''}><span data-i18n="expiring-enabled">Move devices to expiring quota</span></label>
+      ${field('window_hours', 'Window before the reset (hours)', 168, 1)}
+      ${field('hold_hours', 'Hold after a move (hours)', 72, 0.5)}
+      ${field('start_percent', 'Threshold at the start of the window (% left)', 100, 1)}
+      ${field('end_percent', 'Threshold at the reset (% left)', 100, 1)}
+      <div class="block-rule-actions wide">
+        <button type="submit" data-i18n="expiring-save">Save</button>
+        ${settings?.updated_at ? `<span class="muted tiny"><span data-i18n="admin-rule-updated">Last changed</span> ${timeHtml(settings.updated_at)}${settings.updated_by ? ` · ${escapeHtml(settings.updated_by)}` : ''}</span>` : ''}
+      </div>
+    </form>
+    ${table}
+    ${outside ? `<p class="muted tiny">${outside} <span data-i18n="expiring-outside">account(s) are not within the window of their weekly reset.</span></p>` : ''}
+  </article>`;
+}
+
 export function adminView({
   blockRules = [],
   failoverAccounts = [],
   failoverDevices = [],
+  expiringQuota = null,
   csrf,
   error = null,
   openMode = false,
@@ -5911,6 +6002,7 @@ export function adminView({
       </header>
       ${error ? `<div class="notice error" role="alert">${escapeHtml(error)}</div>` : ''}
       ${failoverSection({ accounts: failoverAccounts, devices: failoverDevices, csrf })}
+      ${expiringQuotaSection({ accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf })}
       <article class="card stack">
         <div>
           <h2 data-i18n="admin-block-heading">Blocked models</h2>

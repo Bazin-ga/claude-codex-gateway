@@ -1,5 +1,12 @@
 import { Buffer } from 'node:buffer';
 import zlib from 'node:zlib';
+import {
+  expiringHoldUntil,
+  expiringMoveHolds,
+  expiringQuotaStatus,
+  isExpiringMove,
+  normalizeExpiringQuota,
+} from './expiring-quota.js';
 
 /**
  * Quota-exhaustion failover: when an account's subscription allowance is used
@@ -646,6 +653,13 @@ export function beginFailover({
   // The Claude model family the request is for, when the gateway has read it
   // already; see claudeModelFamily.
   family = null,
+  // The console's expiring-quota settings (see expiring-quota.js); read from
+  // the store when not given.
+  expiringQuota = undefined,
+  // The freshest usage reading for an account, for judging whether its weekly
+  // allowance is expiring unused. Defaults to the usage snapshot; a proxy that
+  // sees fresher figures on its own traffic passes those.
+  quotaReadingFor = null,
   log = () => {},
   logPrefix,
   now = Date.now,
@@ -669,6 +683,32 @@ export function beginFailover({
     exhaustedBy,
     now: now(),
   });
+  let expiringSettings;
+  try {
+    expiringSettings = normalizeExpiringQuota(expiringQuota === undefined
+      ? store.expiringQuotaSettings?.()
+      : expiringQuota);
+  } catch {
+    expiringSettings = normalizeExpiringQuota(null);
+  }
+  const expiringOn = enabled && expiringSettings.enabled;
+  const expiringStatus = (candidate) => {
+    let reading = null;
+    try {
+      reading = quotaReadingFor ? quotaReadingFor(candidate.id) : snapshot(candidate.id);
+    } catch {
+      reading = null;
+    }
+    return expiringQuotaStatus(candidate, reading, expiringSettings, now());
+  };
+  // A device moved here for expiring quota stays while its hold lasts, as long
+  // as the account can still serve: a refusal or a broken credential ends the
+  // stay like any other failover.
+  const holdingExpiring = Boolean(markerHome) && isExpiringMove(marker)
+    && ['healthy', 'stored'].includes(account.status)
+    && !isExhausted(account.id)
+    && !store.failoverCandidateProblem?.(account)
+    && expiringMoveHolds(marker, { settings: expiringSettings, status: expiringStatus(account), now: now() });
   let current = account;
   // The account the device row points at, which is where a persistent move
   // has to start from.
@@ -677,7 +717,7 @@ export function beginFailover({
   // account can answer again sooner, and a fresh usage reading (or a
   // successful request) clears the exhaustion entry; when that happens the
   // device should go home immediately, not wait for the announced reset.
-  if (markerHome && homeAccount === markerHome
+  if (markerHome && homeAccount === markerHome && !holdingExpiring
     && ['healthy', 'stored'].includes(markerHome.status)
     && !isExhausted(markerHome.id)
     && !store.failoverCandidateProblem?.(markerHome)) {
@@ -707,8 +747,7 @@ export function beginFailover({
     accountWide: false,
     nextBackup({ allowLastResort = true, family: requestFamily = family } = {}) {
       if (!enabled) return null;
-      const backup = chooseFailoverAccount({
-        allowLastResort,
+      const pick = (options) => chooseFailoverAccount({
         family: requestFamily,
         store,
         homeAccount,
@@ -718,7 +757,16 @@ export function beginFailover({
         exhaustedBy,
         acceptCandidate,
         now: now(),
+        ...options,
       });
+      // A backup whose week is about to reset unused goes first; the chain's
+      // own order decides among the rest.
+      const backup = (expiringOn
+        ? pick({
+          allowLastResort: false,
+          acceptCandidate: (candidate) => acceptCandidate(candidate) && expiringStatus(candidate).qualifies,
+        })
+        : null) ?? pick({ allowLastResort });
       if (backup) tried.push(backup.id);
       return backup;
     },
@@ -737,6 +785,25 @@ export function beginFailover({
       if (state.recorded || !state.failedOverFrom || !state.accountWide
         || deviceSelectedId === state.account.id) return;
       state.recorded = true;
+      const expiringMove = state.expiringMove?.accountId === state.account.id ? state.expiringMove : null;
+      if (expiringMove) {
+        store.failoverDeviceAccount?.({
+          deviceId: device.id,
+          homeAccountId: homeAccount.id,
+          fromAccountId: deviceSelectedId,
+          toAccountId: state.account.id,
+          returnAfterMs: expiringMove.holdUntilMs,
+          kind: 'expiring',
+          resetsAtMs: expiringMove.resetsAtMs,
+          reason: `expiring quota on ${state.account.alias}: ${expiringMove.remainingPercent}% left, `
+            + `${expiringMove.hoursLeft}h before its weekly reset`,
+        })?.catch?.((error) => log(`${logPrefix}_failover_persist_failed`, {
+          device_id: device.id,
+          to_account_id: state.account.id,
+          code: error?.code ?? error?.name ?? 'unknown',
+        }));
+        return;
+      }
       // Prefer what the gateway saw, then what the usage reading says; a
       // guessed quarter of an hour only when neither knows.
       const returnAfterMs = exhaustion.exhausted(homeAccount.id, now())?.until
@@ -763,6 +830,9 @@ export function beginFailover({
     // upstream and has not reset: the refusal to answer with instead of
     // sending the request to collect it again.
     refusal: null,
+    // Set when the request was moved to an account whose weekly allowance is
+    // about to reset unused: what recordMove needs to hold the device there.
+    expiringMove: null,
   };
   const refused = exhaustion.exhausted(current.id, now());
   const refusedForModel = exhaustion.modelExhausted(current.id, family, now());
@@ -785,6 +855,45 @@ export function beginFailover({
       });
       state.moveTo(backup, { accountWide: accountDoubted });
       state.preflight = true;
+    }
+  }
+  // Expiring quota: a device on an account that is not about to waste its week
+  // moves to one in its chain that is, before anything is sent. Only a backup
+  // believed fully usable is taken — moving a healthy device on a doubt would
+  // trade a sure answer for a likely refusal.
+  if (expiringOn && state.account === current && !holdingExpiring && !expiringStatus(current).qualifies) {
+    const target = chooseFailoverAccount({
+      allowLastResort: false,
+      family,
+      store,
+      homeAccount,
+      exclude: tried,
+      exhaustion,
+      usageSnapshotFor: snapshot,
+      exhaustedBy,
+      acceptCandidate: (candidate) => acceptCandidate(candidate) && expiringStatus(candidate).qualifies,
+      now: now(),
+    });
+    if (target) {
+      tried.push(target.id);
+      const status = expiringStatus(target);
+      log(`${logPrefix}_expiring_quota_move`, {
+        device_id: device.id,
+        from_account_id: current.id,
+        to_account_id: target.id,
+        remaining_percent: status.remaining_percent,
+        threshold_percent: status.threshold_percent,
+        hours_left: status.hours_left,
+      });
+      state.moveTo(target);
+      state.preflight = true;
+      state.expiringMove = {
+        accountId: target.id,
+        holdUntilMs: expiringHoldUntil(expiringSettings, status, now()),
+        resetsAtMs: status.resets_at_ms,
+        remainingPercent: status.remaining_percent,
+        hoursLeft: status.hours_left,
+      };
     }
   }
   // Only a refusal that was kept can be replayed; without one the request
