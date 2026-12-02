@@ -611,6 +611,8 @@ export async function handleClaudeProxy(req, res, {
       return claudeReserveHold({ account: candidate, device, quotaSignal, snapshot });
     },
     family: claudeModelFamily(prefixModel),
+    // The usage poll is an hour old; the account's own answers are not.
+    quotaReadingFor: (id) => quotaSignal.merge(id, usageSnapshotFor(id)),
     log,
     logPrefix: 'claude_proxy',
   });

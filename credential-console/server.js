@@ -2070,6 +2070,11 @@ export async function createCredentialConsole(options = {}) {
           .filter((account) => ['claude', 'codex'].includes(account.provider)),
         failoverDevices: store.publicDevices()
           .filter((device) => device.account_failover && !device.revoked_at),
+        expiringQuota: {
+          ...store.expiringQuotaSettings(),
+          updated_at: store.state.expiring_quota?.updated_at ?? null,
+          updated_by: store.state.expiring_quota?.updated_by ?? null,
+        },
         csrf: session.csrf,
         error: url.searchParams.get('error'),
         openMode,
@@ -2260,6 +2265,44 @@ export async function createCredentialConsole(options = {}) {
           backupAccountIds: next.backup_account_ids,
           actor,
         });
+        redirect(res, `/admin${anchor}`);
+      } catch (error) {
+        redirect(res, `/admin?error=${encodeURIComponent(error.message)}${anchor}`);
+      }
+      return;
+    }
+
+    // Use expiring quota first: the settings form, and excluding an account or
+    // taking it back in. Edited like the failover chains; the store audits who.
+    const expiringAccountParams = routeMatch(path, '/admin/expiring-quota/accounts/:id');
+    if (req.method === 'POST' && (path === '/admin/expiring-quota' || expiringAccountParams)) {
+      const session = requireSession(req, res);
+      if (!session) return;
+      const form = await readForm(req).catch(() => ({}));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused', 'Invalid CSRF token.', { error: true, openMode }));
+        return;
+      }
+      const actor = actorFor(session);
+      const anchor = expiringAccountParams
+        ? `#expiring-${encodeURIComponent(expiringAccountParams.id)}`
+        : '#expiring-quota';
+      try {
+        if (expiringAccountParams) {
+          if (!['exclude', 'include'].includes(form.op)) throw new Error('unknown change');
+          await store.setExpiringQuotaExclusion(expiringAccountParams.id, { excluded: form.op === 'exclude', actor });
+        } else {
+          // An unchecked checkbox is simply absent from a form submission.
+          const settings = await store.setExpiringQuota({
+            enabled: form.enabled === '1',
+            windowHours: form.window_hours,
+            startPercent: form.start_percent,
+            endPercent: form.end_percent,
+            holdHours: form.hold_hours,
+            actor,
+          });
+          log('expiring_quota_updated', { enabled: settings.enabled, actor });
+        }
         redirect(res, `/admin${anchor}`);
       } catch (error) {
         redirect(res, `/admin?error=${encodeURIComponent(error.message)}${anchor}`);
