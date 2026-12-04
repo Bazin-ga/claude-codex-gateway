@@ -154,6 +154,19 @@ export function expiringQuotaStatus(account, snapshot, settings, now = Date.now(
   return { ...status, qualifies: true };
 }
 
+/**
+ * Whether a person chose this device's account recently enough that it is not
+ * moved for expiring quota: within one hold of a switch, a reassignment or a
+ * "Return now" from the console. Otherwise a member who picked an account, or
+ * an administrator who sent a device home, would see it moved away again on
+ * its next request. Running out still fails it over as before.
+ */
+export function expiringChoiceStands(device, settings, now = Date.now()) {
+  const chosenAt = Date.parse(String(device?.account_chosen_at ?? ''));
+  if (!Number.isFinite(chosenAt)) return false;
+  return now - chosenAt < normalizeExpiringQuota(settings).hold_hours * HOUR_MS;
+}
+
 /** Whether a device's failover marker is a move made for expiring quota. */
 export function isExpiringMove(marker) {
   return marker?.kind === 'expiring';

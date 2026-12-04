@@ -265,6 +265,10 @@ pre { background: #111a17; color: #e9f2ed; border-radius: 12px; padding: 16px; o
 .guard-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 4px; }
 .guard-toggle, .guard-threshold { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
 .guard-toggle input[type="checkbox"] { width: auto; margin-top: 0; }
+.explainer { margin: 4px 0 10px; }
+.explainer summary { cursor: pointer; font-weight: 700; color: var(--blue); }
+.explainer video { display: block; width: 100%; max-width: 720px; margin-top: 10px; border-radius: 12px; background: #000; }
+html[lang="zh-CN"] .explainer video[data-video-lang="en"], html:not([lang="zh-CN"]) .explainer video[data-video-lang="zh"] { display: none; }
 .guard-threshold input { width: 62px; }
 .guard-form .muted.tiny { flex-basis: 100%; }
 .block-rule { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: var(--card); }
@@ -6320,7 +6324,20 @@ const EXPIRING_REASONS = Object.freeze({
  * stands against the line right now — judged by the same function the gateway
  * routes by, on the same merged reading.
  */
-function expiringQuotaSection({ accounts, devices, settings, csrf }) {
+/**
+ * The explainer video, in whichever of its languages the page is showing: both
+ * are in the page, CSS hides the other, and neither is fetched until played.
+ */
+function explainerVideo(videos) {
+  const languages = Object.entries(videos ?? {}).filter(([, files]) => Array.isArray(files) && files.length);
+  if (!languages.length) return '';
+  return `<details class="explainer" data-explainer>
+      <summary data-i18n="expiring-video-open">Watch the 40-second explainer</summary>
+      ${languages.map(([language, files]) => `<video controls playsinline preload="none" data-video-lang="${escapeHtml(language)}">${files.map((file) => `<source src="${escapeHtml(file.url)}" type="${escapeHtml(file.type)}">`).join('')}</video>`).join('')}
+    </details>`;
+}
+
+function expiringQuotaSection({ accounts, devices, settings, csrf, explainer = null }) {
   const policy = normalizeExpiringQuota(settings);
   const drawn = new Map();
   for (const device of devices) {
@@ -6376,6 +6393,7 @@ function expiringQuotaSection({ accounts, devices, settings, csrf }) {
     <div>
       <h2 data-i18n="expiring-heading">Use expiring quota first</h2>
       <p class="muted" data-i18n="expiring-intro">An account close to its weekly reset with much of its week unused draws the devices whose failover chain names it, so that quota is spent instead of lost at the reset. The devices move back by themselves.</p>
+      ${explainerVideo(explainer)}
       <p class="muted tiny" data-i18n="expiring-rules">Within the window before the weekly reset, an account counts while the share of its week left is at least a line that falls evenly from the starting threshold to the threshold at the reset. A device moved for it stays for the hold even if the account dips under the line meanwhile; after that it stays only while the account is still over the line. The reset, or the account running out, ends the stay at once. Excluded accounts are never moved to.</p>
     </div>
     <form method="post" action="/admin/expiring-quota" class="block-rule-form">
@@ -6400,6 +6418,7 @@ export function adminView({
   failoverAccounts = [],
   failoverDevices = [],
   expiringQuota = null,
+  expiringExplainer = null,
   csrf,
   error = null,
   openMode = false,
@@ -6417,7 +6436,9 @@ export function adminView({
       </header>
       ${error ? `<div class="notice error" role="alert">${escapeHtml(error)}</div>` : ''}
       ${failoverSection({ accounts: failoverAccounts, devices: failoverDevices, csrf })}
-      ${expiringQuotaSection({ accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf })}
+      ${expiringQuotaSection({
+    accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf, explainer: expiringExplainer,
+  })}
       ${adminUsers ? adminUsersSection({ adminUsers, currentAdmin, csrf }) : ''}
       <article class="card stack">
         <div>

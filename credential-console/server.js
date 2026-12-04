@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { APP_ASSET_SHA256, APP_ASSET_SOURCE, APP_ASSET_URL } from './lib/app-asset.js';
+import { EXPIRING_QUOTA_EXPLAINER, explainerForPath, sendExplainer } from './lib/explainer-video.js';
 import http from 'node:http';
 import https from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
@@ -2080,6 +2081,7 @@ export async function createCredentialConsole(options = {}) {
           .filter((account) => ['claude', 'codex'].includes(account.provider)),
         failoverDevices: store.publicDevices()
           .filter((device) => device.account_failover && !device.revoked_at),
+        expiringExplainer: EXPIRING_QUOTA_EXPLAINER,
         expiringQuota: {
           ...store.expiringQuotaSettings(),
           updated_at: store.state.expiring_quota?.updated_at ?? null,
@@ -2672,6 +2674,14 @@ export async function createCredentialConsole(options = {}) {
         'Content-Length': variant.body.length,
       });
       res.end(req.method === 'HEAD' ? undefined : variant.body);
+      return;
+    }
+
+    const explainer = ['GET', 'HEAD'].includes(req.method) && path.startsWith('/assets/')
+      ? explainerForPath(path)
+      : null;
+    if (explainer) {
+      sendExplainer(req, res, explainer);
       return;
     }
 
