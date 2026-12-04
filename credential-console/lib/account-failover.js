@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import zlib from 'node:zlib';
 import {
+  expiringChoiceStands,
   expiringHoldUntil,
   expiringMoveHolds,
   expiringQuotaStatus,
@@ -701,6 +702,8 @@ export function beginFailover({
     }
     return expiringQuotaStatus(candidate, reading, expiringSettings, now());
   };
+  // An account worth moving to for its expiring quota.
+  const expiringTarget = (candidate) => acceptCandidate(candidate) && expiringStatus(candidate).qualifies;
   // A device moved here for expiring quota stays while its hold lasts, as long
   // as the account can still serve: a refusal or a broken credential ends the
   // stay like any other failover.
@@ -762,10 +765,7 @@ export function beginFailover({
       // A backup whose week is about to reset unused goes first; the chain's
       // own order decides among the rest.
       const backup = (expiringOn
-        ? pick({
-          allowLastResort: false,
-          acceptCandidate: (candidate) => acceptCandidate(candidate) && expiringStatus(candidate).qualifies,
-        })
+        ? pick({ allowLastResort: false, acceptCandidate: expiringTarget })
         : null) ?? pick({ allowLastResort });
       if (backup) tried.push(backup.id);
       return backup;
@@ -861,7 +861,9 @@ export function beginFailover({
   // moves to one in its chain that is, before anything is sent. Only a backup
   // believed fully usable is taken — moving a healthy device on a doubt would
   // trade a sure answer for a likely refusal.
-  if (expiringOn && state.account === current && !holdingExpiring && !expiringStatus(current).qualifies) {
+  if (expiringOn && state.account === current && !holdingExpiring
+    && !expiringChoiceStands(device, expiringSettings, now())
+    && !expiringStatus(current).qualifies) {
     const target = chooseFailoverAccount({
       allowLastResort: false,
       family,
@@ -871,7 +873,7 @@ export function beginFailover({
       exhaustion,
       usageSnapshotFor: snapshot,
       exhaustedBy,
-      acceptCandidate: (candidate) => acceptCandidate(candidate) && expiringStatus(candidate).qualifies,
+      acceptCandidate: expiringTarget,
       now: now(),
     });
     if (target) {

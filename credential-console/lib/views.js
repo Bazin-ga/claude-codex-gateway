@@ -5936,7 +5936,30 @@ const EXPIRING_REASONS = Object.freeze({
  * stands against the line right now — judged by the same function the gateway
  * routes by, on the same merged reading.
  */
-function expiringQuotaSection({ accounts, devices, settings, csrf }) {
+/**
+ * The explainer video, in whichever of its languages the page is showing: both
+ * are in the page, CSS hides the other, and neither is fetched until played.
+ */
+function explainerVideo(videos) {
+  const languages = Object.entries(videos ?? {}).filter(([, files]) => Array.isArray(files) && files.length);
+  if (!languages.length) return '';
+  // Its rules travel with it rather than in the shared stylesheet, which every
+  // page carries: Singapore's 30-day metrics page sits a few hundred bytes
+  // under its 512 KiB ceiling.
+  return `<style>
+.explainer { margin: 4px 0 10px; }
+.explainer summary { cursor: pointer; font-weight: 700; color: var(--blue); }
+.explainer video { display: block; width: 100%; max-width: 720px; margin-top: 10px; border-radius: 12px; background: #000; }
+html[lang="zh-CN"] .explainer video[data-video-lang="en"],
+html:not([lang="zh-CN"]) .explainer video[data-video-lang="zh"] { display: none; }
+</style>
+    <details class="explainer" data-explainer>
+      <summary data-i18n="expiring-video-open">Watch the 40-second explainer</summary>
+      ${languages.map(([language, files]) => `<video controls playsinline preload="none" data-video-lang="${escapeHtml(language)}">${files.map((file) => `<source src="${escapeHtml(file.url)}" type="${escapeHtml(file.type)}">`).join('')}</video>`).join('')}
+    </details>`;
+}
+
+function expiringQuotaSection({ accounts, devices, settings, csrf, explainer = null }) {
   const policy = normalizeExpiringQuota(settings);
   const drawn = new Map();
   for (const device of devices) {
@@ -5992,6 +6015,7 @@ function expiringQuotaSection({ accounts, devices, settings, csrf }) {
     <div>
       <h2 data-i18n="expiring-heading">Use expiring quota first</h2>
       <p class="muted" data-i18n="expiring-intro">An account close to its weekly reset with much of its week unused draws the devices whose failover chain names it, so that quota is spent instead of lost at the reset. The devices move back by themselves.</p>
+      ${explainerVideo(explainer)}
       <p class="muted tiny" data-i18n="expiring-rules">Within the window before the weekly reset, an account counts while the share of its week left is at least a line that falls evenly from the starting threshold to the threshold at the reset. A device moved for it stays for the hold even if the account dips under the line meanwhile; after that it stays only while the account is still over the line. The reset, or the account running out, ends the stay at once. Excluded accounts are never moved to.</p>
     </div>
     <form method="post" action="/admin/expiring-quota" class="block-rule-form">
@@ -6016,6 +6040,7 @@ export function adminView({
   failoverAccounts = [],
   failoverDevices = [],
   expiringQuota = null,
+  expiringExplainer = null,
   csrf,
   error = null,
   openMode = false,
@@ -6030,7 +6055,9 @@ export function adminView({
       </header>
       ${error ? `<div class="notice error" role="alert">${escapeHtml(error)}</div>` : ''}
       ${failoverSection({ accounts: failoverAccounts, devices: failoverDevices, csrf })}
-      ${expiringQuotaSection({ accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf })}
+      ${expiringQuotaSection({
+    accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf, explainer: expiringExplainer,
+  })}
       <article class="card stack">
         <div>
           <h2 data-i18n="admin-block-heading">Blocked models</h2>

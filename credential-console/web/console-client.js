@@ -157,6 +157,7 @@ const translations = {
   'expiring-include': '恢复参与',
   'expiring-outside': '个账号不在每周重置前的窗口期内。',
   'expiring-move-pill': '临近重置优先',
+  'expiring-video-open': '看 40 秒说明视频',
   'failover-summary-on': '自动切换已开启',
   'failover-summary-off': '自动切换未开启',
   'failover-summary-edit': '在「管理」中设置',
@@ -2329,3 +2330,29 @@ document.addEventListener('submit', (event) => {
     event.stopPropagation();
   }
 }, true);
+
+
+// The explainer video on the Administration tab: opening it plays the copy in
+// the page's language (the click is the gesture a browser wants before it
+// plays anything); closing it, or switching language, stops whatever was
+// playing. Both copies are in the page and CSS shows one.
+function explainerVideos(details) {
+  return [...details.querySelectorAll('video[data-video-lang]')];
+}
+document.addEventListener('toggle', (event) => {
+  const details = event.target instanceof HTMLDetailsElement && event.target.matches('[data-explainer]')
+    ? event.target
+    : null;
+  if (!details) return;
+  const videos = explainerVideos(details);
+  if (!details.open) {
+    videos.forEach((video) => video.pause());
+    return;
+  }
+  const language = currentLanguage();
+  const video = videos.find((entry) => entry.dataset.videoLang === language) ?? videos[0];
+  video?.play?.()?.catch?.(() => {});
+}, true);
+window.addEventListener('credential-console-language', () => {
+  document.querySelectorAll('[data-explainer] video').forEach((video) => video.pause());
+});
