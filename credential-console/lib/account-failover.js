@@ -736,6 +736,41 @@ export function beginFailover({
       }));
     current = markerHome;
     deviceSelectedId = markerHome.id;
+  } else if (markerHome && homeAccount === markerHome && !holdingExpiring && isExpiringMove(marker)) {
+    // The stay is over but home still cannot take the device back — it was
+    // already away on a backup when it was moved here. It goes back to that
+    // backup rather than staying on, and spending, an account it was only
+    // lent while its quota was expiring.
+    const previous = marker.from_account_id && marker.from_account_id !== account.id
+      ? store.accountById(marker.from_account_id)
+      : null;
+    if (previous?.provider === account.provider
+      && ['healthy', 'stored'].includes(previous.status)
+      && !isExhausted(previous.id)
+      && !store.failoverCandidateProblem?.(previous)) {
+      log(`${logPrefix}_expiring_quota_return`, {
+        device_id: device.id,
+        from_account_id: account.id,
+        to_account_id: previous.id,
+        home_account_id: markerHome.id,
+      });
+      store.failoverDeviceAccount?.({
+        deviceId: device.id,
+        homeAccountId: markerHome.id,
+        fromAccountId: account.id,
+        toAccountId: previous.id,
+        returnAfterMs: exhaustion.exhausted(markerHome.id, now())?.until
+          ?? usageExhaustedUntil(snapshot(markerHome.id), now())
+          ?? now() + FAILOVER_UNKNOWN_RESET_MS,
+        reason: `expiring quota on ${account.alias} is over; back to ${previous.alias}`,
+      })?.catch?.((error) => log(`${logPrefix}_failover_persist_failed`, {
+        device_id: device.id,
+        to_account_id: previous.id,
+        code: error?.code ?? error?.name ?? 'unknown',
+      }));
+      current = previous;
+      deviceSelectedId = previous.id;
+    }
   }
   const tried = [current.id];
   const state = {
