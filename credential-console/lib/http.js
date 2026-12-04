@@ -213,6 +213,7 @@ export function baseHeaders({ nonce = null } = {}) {
       `script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''}`,
       "connect-src 'self'",
       "img-src 'self' data:",
+      "media-src 'self'",
       "form-action 'self'",
       "base-uri 'none'",
       "frame-ancestors 'none'",

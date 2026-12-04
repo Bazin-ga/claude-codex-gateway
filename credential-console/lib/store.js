@@ -549,6 +549,7 @@ export class CredentialStore {
         : device.allowed_account_ids,
       selectedAccountId: device.selected_account_id,
       accountFailover: device.account_failover ? { ...device.account_failover } : null,
+      accountChosenAt: device.account_chosen_at,
       audit: [...this.state.audit],
     };
   }
@@ -560,6 +561,8 @@ export class CredentialStore {
     else delete device.selected_account_id;
     if (before.accountFailover) device.account_failover = before.accountFailover;
     else delete device.account_failover;
+    if (before.accountChosenAt === undefined) delete device.account_chosen_at;
+    else device.account_chosen_at = before.accountChosenAt;
     this.state.audit = before.audit;
   }
 
@@ -872,6 +875,7 @@ export class CredentialStore {
         // A person choosing the account outranks the gateway's temporary move:
         // without this the device would be switched back on its own later.
         delete device.account_failover;
+        device.account_chosen_at = nowIso();
         const outcome = policy.selectedAccountId === selectedAccountId && allowedAdded.length === 0
           ? 'noop'
           : 'success';
@@ -943,6 +947,7 @@ export class CredentialStore {
         device.allowed_account_ids = [...policy.allowedAccountIds];
         device.selected_account_id = selectedAccountId;
         delete device.account_failover;
+        device.account_chosen_at = nowIso();
         this.audit('device_account_switched', this.#deviceAccountAudit({
           device,
           previousAccountId: policy.selectedAccountId,
@@ -1635,6 +1640,9 @@ export class CredentialStore {
         && policy.allowedAccountIds.includes(home.id)
         && !this.failoverCandidateProblem(home, device);
       delete device.account_failover;
+      // Returned from the console by a person: like any account chosen by
+      // hand, it is not moved again for expiring quota for a while.
+      if (back && !String(actor).startsWith('gateway:')) device.account_chosen_at = nowIso();
       if (back) {
         device.selected_account_id = home.id;
         const added = Array.isArray(marker.allowed_added) ? marker.allowed_added : [];
@@ -2700,6 +2708,7 @@ export class CredentialStore {
             device.allowed_account_ids = allowed;
             device.selected_account_id = selectedAccountId;
             delete device.account_failover;
+            device.account_chosen_at = nowIso();
             applied.push({ device, before, previousAccountId: policy.selectedAccountId, allowedAdded });
           } catch (error) {
             // One bad row must not sink the batch; it is reported instead.
@@ -3073,6 +3082,7 @@ export class CredentialStore {
           device.allowed_account_ids = allowed;
           device.selected_account_id = target.id;
           delete device.account_failover;
+          device.account_chosen_at = nowIso();
           this.audit('device_account_configured', this.#deviceAccountAudit({
             device,
             previousAccountId: policy.selectedAccountId,

@@ -44,6 +44,7 @@ async function fixture(t, readings) {
   return {
     store,
     accounts,
+    baseUrl,
     async page(path = '/admin') {
       const response = await fetch(`${baseUrl}${path}`);
       const cookie = response.headers.getSetCookie()[0].split(';')[0];
@@ -136,4 +137,66 @@ test('each account in its window shows where it stands against the line, and can
   await app.post(`/admin/expiring-quota/accounts/${app.accounts.backup.id}`, { op: 'include' });
   assert.deepEqual(app.store.expiringQuotaSettings().excluded_account_ids, []);
   assert.equal(app.store.expiringQuotaSettings().enabled, true, 'excluding does not touch the other settings');
+});
+
+test('the explainer videos are on the page and served with byte ranges', async (t) => {
+  const { EXPIRING_QUOTA_EXPLAINER } = await import('../lib/explainer-video.js');
+  const app = await fixture(t, () => ({}));
+  const page = await fetch(`${app.baseUrl}/admin`);
+  assert.match(page.headers.get('content-security-policy'), /media-src 'self'/,
+    'without media-src the default-src none policy blocks the video');
+  const html = section(await page.text());
+  assert.match(html, /preload="none"/, 'nothing is downloaded until somebody plays it');
+  for (const language of ['zh', 'en']) {
+    const files = EXPIRING_QUOTA_EXPLAINER[language];
+    assert.deepEqual(files.map((file) => file.type), ['video/mp4', 'video/webm'],
+      `the ${language} video ships in both formats, H.264 first`);
+    assert.ok(html.includes(`data-video-lang="${language}"><source src="${files[0].url}" type="video/mp4">`
+      + `<source src="${files[1].url}" type="video/webm"></video>`));
+  }
+  for (const video of Object.values(EXPIRING_QUOTA_EXPLAINER).flat()) {
+
+    const full = await fetch(`${app.baseUrl}${video.url}`);
+    assert.equal(full.status, 200);
+    assert.equal(full.headers.get('content-type'), video.type);
+    assert.equal(full.headers.get('accept-ranges'), 'bytes');
+    assert.equal(Number(full.headers.get('content-length')), video.size);
+    assert.equal((await full.arrayBuffer()).byteLength, video.size);
+
+    const part = await fetch(`${app.baseUrl}${video.url}`, { headers: { Range: 'bytes=100-199' } });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get('content-range'), `bytes 100-199/${video.size}`);
+    assert.equal((await part.arrayBuffer()).byteLength, 100);
+
+    const tail = await fetch(`${app.baseUrl}${video.url}`, { headers: { Range: 'bytes=-10' } });
+    assert.equal(tail.status, 206);
+    assert.equal(tail.headers.get('content-range'), `bytes ${video.size - 10}-${video.size - 1}/${video.size}`);
+    await tail.arrayBuffer();
+
+    const open = await fetch(`${app.baseUrl}${video.url}`, { headers: { Range: 'bytes=0-' } });
+    assert.equal(open.status, 206, 'the first request Safari makes');
+    assert.equal(Number(open.headers.get('content-length')), video.size);
+    await open.arrayBuffer();
+
+    const beyond = await fetch(`${app.baseUrl}${video.url}`, { headers: { Range: `bytes=${video.size}-` } });
+    assert.equal(beyond.status, 416);
+    assert.equal(beyond.headers.get('content-range'), `bytes */${video.size}`);
+    await beyond.arrayBuffer();
+
+    const head = await fetch(`${app.baseUrl}${video.url}`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(Number(head.headers.get('content-length')), video.size);
+  }
+  assert.equal((await fetch(`${app.baseUrl}/assets/expiring-quota-explainer-fr.mp4`)).status, 404);
+});
+
+test('a malformed or multi-part range is answered with the whole file', async () => {
+  const { requestedRange } = await import('../lib/explainer-video.js');
+  assert.equal(requestedRange(undefined, 100), null);
+  assert.equal(requestedRange('bytes=0-1,5-6', 100), null);
+  assert.equal(requestedRange('items=0-1', 100), null);
+  assert.equal(requestedRange('bytes=-', 100), null);
+  assert.deepEqual(requestedRange('bytes=90-500', 100), { start: 90, end: 99 });
+  assert.equal(requestedRange('bytes=50-10', 100), 'unsatisfiable');
+  assert.equal(requestedRange('bytes=-0', 100), 'unsatisfiable');
 });
