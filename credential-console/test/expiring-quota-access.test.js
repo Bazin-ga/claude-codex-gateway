@@ -109,3 +109,87 @@ test('"Return now" from the console sticks instead of bouncing back to the expir
   await store.failbackDeviceAccount({ deviceId: id, reason: 'reset' });
   assert.equal(deviceById(store, id).account_chosen_at, before);
 });
+
+test('a device that was already on a backup goes back to it, not to an exhausted home, when the stay ends', async () => {
+  const store = await newStore();
+  const home = await claude(store, 'claude-home');
+  const backup = await claude(store, 'claude-backup');
+  const expiring = await claude(store, 'claude-expiring');
+  await store.setAccountFailover(home.id, {
+    enabled: true, backupAccountIds: [backup.id, expiring.id], actor: 'test',
+  });
+  const issued = await store.issueDeviceCredential({ accountId: home.id, memberLabel: 'm', deviceName: 'd' });
+  const id = issued.device.id;
+  const now = Date.now();
+  const exhaustion = new QuotaExhaustion();
+  exhaustion.mark(home.id, { resetsAtMs: now + 30 * HOUR, claim: 'seven_day' }, now);
+  // Home ran out earlier: the device is on its backup.
+  await store.failoverDeviceAccount({
+    deviceId: id, homeAccountId: home.id, fromAccountId: home.id, toAccountId: backup.id,
+    returnAfterMs: now + 30 * HOUR, reason: 'quota exhausted on claude-home',
+  });
+  const readings = {
+    [home.id]: usage(0, 30, now),
+    [backup.id]: usage(50, 100, now),
+    [expiring.id]: usage(70, 10, now),
+  };
+  const run = (at) => beginFailover({
+    store,
+    device: deviceById(store, id),
+    account: store.accountById(deviceById(store, id).selected_account_id),
+    exhaustion,
+    usageSnapshotFor: (accountId) => readings[accountId] ?? null,
+    logPrefix: 'test',
+    now: () => at,
+  });
+  const moved = run(now);
+  assert.equal(moved.account.id, expiring.id, 'lent to the expiring account');
+  moved.recordMove();
+  await store.serialized(async () => {});
+  assert.equal(deviceById(store, id).account_failover.from_account_id, backup.id);
+  assert.equal(deviceById(store, id).account_failover.home_account_id, home.id, 'home is kept');
+
+  // The hold is over and the account is under the line; home is still out.
+  readings[expiring.id] = usage(2, 3, now + 7 * HOUR);
+  const back = run(now + 7 * HOUR);
+  assert.equal(back.account.id, backup.id);
+  await store.serialized(async () => {});
+  const marker = deviceById(store, id).account_failover;
+  assert.equal(deviceById(store, id).selected_account_id, backup.id);
+  assert.equal(marker.kind, undefined, 'an ordinary failover marker again');
+  assert.equal(marker.home_account_id, home.id, 'and it still returns home once home recovers');
+});
+
+test('with neither home nor the earlier backup usable, the device stays where it is', async () => {
+  const store = await newStore();
+  const home = await claude(store, 'claude-home');
+  const backup = await claude(store, 'claude-backup');
+  const expiring = await claude(store, 'claude-expiring');
+  await store.setAccountFailover(home.id, {
+    enabled: true, backupAccountIds: [backup.id, expiring.id], actor: 'test',
+  });
+  const issued = await store.issueDeviceCredential({ accountId: home.id, memberLabel: 'm', deviceName: 'd' });
+  const id = issued.device.id;
+  const now = Date.now();
+  await store.failoverDeviceAccount({
+    deviceId: id, homeAccountId: home.id, fromAccountId: home.id, toAccountId: backup.id,
+    returnAfterMs: now + 30 * HOUR,
+  });
+  await store.failoverDeviceAccount({
+    deviceId: id, homeAccountId: home.id, fromAccountId: backup.id, toAccountId: expiring.id,
+    returnAfterMs: now - HOUR, kind: 'expiring', resetsAtMs: now + 3 * HOUR,
+  });
+  const exhaustion = new QuotaExhaustion();
+  exhaustion.mark(home.id, { resetsAtMs: now + 30 * HOUR, claim: 'seven_day' }, now);
+  exhaustion.mark(backup.id, { resetsAtMs: now + 2 * HOUR, claim: 'five_hour' }, now);
+  const state = beginFailover({
+    store,
+    device: deviceById(store, id),
+    account: store.accountById(expiring.id),
+    exhaustion,
+    usageSnapshotFor: (accountId) => ({ [expiring.id]: usage(2, 3, now) })[accountId] ?? null,
+    logPrefix: 'test',
+    now: () => now,
+  });
+  assert.equal(state.account.id, expiring.id);
+});

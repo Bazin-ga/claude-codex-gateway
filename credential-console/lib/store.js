@@ -1416,6 +1416,9 @@ export class CredentialStore {
             kind: 'expiring',
             hold_until: Number.isFinite(returnAfterMs) ? new Date(returnAfterMs).toISOString() : null,
             resets_at: Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null,
+            // Where the device was when it was lent to the expiring account:
+            // somewhere to go back to if home still cannot take it.
+            from_account_id: fromAccountId,
           }
           : {}),
       };
