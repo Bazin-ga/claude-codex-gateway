@@ -265,10 +265,6 @@ pre { background: #111a17; color: #e9f2ed; border-radius: 12px; padding: 16px; o
 .guard-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 4px; }
 .guard-toggle, .guard-threshold { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
 .guard-toggle input[type="checkbox"] { width: auto; margin-top: 0; }
-.explainer { margin: 4px 0 10px; }
-.explainer summary { cursor: pointer; font-weight: 700; color: var(--blue); }
-.explainer video { display: block; width: 100%; max-width: 720px; margin-top: 10px; border-radius: 12px; background: #000; }
-html[lang="zh-CN"] .explainer video[data-video-lang="en"], html:not([lang="zh-CN"]) .explainer video[data-video-lang="zh"] { display: none; }
 .guard-threshold input { width: 62px; }
 .guard-form .muted.tiny { flex-basis: 100%; }
 .block-rule { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: var(--card); }
@@ -6331,7 +6327,17 @@ const EXPIRING_REASONS = Object.freeze({
 function explainerVideo(videos) {
   const languages = Object.entries(videos ?? {}).filter(([, files]) => Array.isArray(files) && files.length);
   if (!languages.length) return '';
-  return `<details class="explainer" data-explainer>
+  // Its rules travel with it rather than in the shared stylesheet, which every
+  // page carries: Singapore's 30-day metrics page sits a few hundred bytes
+  // under its 512 KiB ceiling.
+  return `<style>
+.explainer { margin: 4px 0 10px; }
+.explainer summary { cursor: pointer; font-weight: 700; color: var(--blue); }
+.explainer video { display: block; width: 100%; max-width: 720px; margin-top: 10px; border-radius: 12px; background: #000; }
+html[lang="zh-CN"] .explainer video[data-video-lang="en"],
+html:not([lang="zh-CN"]) .explainer video[data-video-lang="zh"] { display: none; }
+</style>
+    <details class="explainer" data-explainer>
       <summary data-i18n="expiring-video-open">Watch the 40-second explainer</summary>
       ${languages.map(([language, files]) => `<video controls playsinline preload="none" data-video-lang="${escapeHtml(language)}">${files.map((file) => `<source src="${escapeHtml(file.url)}" type="${escapeHtml(file.type)}">`).join('')}</video>`).join('')}
     </details>`;
