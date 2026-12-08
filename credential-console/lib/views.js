@@ -4480,7 +4480,7 @@ export function conversationDetailView({
  * the forms is the member's own rows only, each with its authorization link,
  * because that page is otherwise reachable only from the administrator area.
  */
-function memberAccountsView(ownAccounts, csrf) {
+function memberAccountsView(ownAccounts, csrf, { geminiEnabled = false } = {}) {
   const statusText = (account) => (account.status === 'login_required'
     ? '<span class="pill low" data-i18n="member-account-pending">Waiting for authorization</span>'
     : statusBadge(account.status));
@@ -4516,7 +4516,7 @@ function memberAccountsView(ownAccounts, csrf) {
     <div class="grid">
       ${form('claude', 'Add a Claude account', 'member-add-claude', 'The email must be the one you sign in to Claude with; it is checked when you authorize.', 'member-add-claude-help', true, 'claude-max-alex')}
       ${form('codex', 'Add a Codex (ChatGPT) account', 'member-add-codex', 'You sign in to ChatGPT on the next page. The email is optional; if given, it is checked when you authorize.', 'member-add-codex-help', false, 'codex-pro-alex')}
-      ${form('gemini', 'Add a Gemini (Google AI Pro / Ultra) account', 'member-add-gemini', 'You sign in with Google on the next page. The email is optional; if given, it is checked when you authorize. Google may suspend a subscription used through a proxy.', 'member-add-gemini-help', false, 'gemini-ultra-alex')}
+      ${geminiEnabled ? form('gemini', 'Add a Gemini (Google AI Pro / Ultra) account', 'member-add-gemini', 'You sign in with Google on the next page. The email is optional; if given, it is checked when you authorize. Google may suspend a subscription used through a proxy.', 'member-add-gemini-help', false, 'gemini-ultra-alex') : ''}
     </div>
     ${rows ? `<h3 data-i18n="member-accounts-mine">Accounts you added</h3><ul class="member-account-list">${rows}</ul>` : ''}
   </section>`;
@@ -4549,6 +4549,9 @@ export function dashboardView({
   groupFilter = null,
   providerFilter = null,
   bedrockEnabled = false,
+  // Off by default: two Google accounts were suspended within days of joining
+  // (2026-12), so the Gemini cards and forms are hidden unless a console opts in.
+  geminiEnabled = false,
   codexApiKeyEnabled = false,
   deviceGroups = [],
   completedDraft = null,
@@ -4665,7 +4668,7 @@ export function dashboardView({
       ? `<a class="button secondary" href="/accounts/${id}/claude-authorization" data-i18n="owner-authorization">Owner authorization</a>`
       : account.provider === 'codex' && !isCodexApiKeyAccount(account)
         ? `<a class="button secondary" href="/accounts/${id}/codex-authorization" data-i18n="codex-authorization">Codex authorization</a>`
-        : account.provider === 'gemini'
+        : account.provider === 'gemini' && geminiEnabled
           ? `<a class="button secondary" href="/accounts/${id}/gemini-authorization" data-i18n="gemini-authorization">Gemini authorization</a>`
           : '';
     const enrollment = account.provider !== 'claude' ? ''
@@ -4965,7 +4968,7 @@ export function dashboardView({
               <div><button type="button" disabled data-i18n="waiting-owner">Waiting for account owner</button></div>
             </div><p class="muted tiny" data-i18n="owner-add-once">An account owner adds it once below; every member can then self-serve.</p>`}
           </article>
-          <article class="provider-card">
+          ${geminiEnabled ? `<article class="provider-card">
             <div class="provider-title"><h2>Gemini</h2>${geminiUsableAccounts.length ? statusBadge('healthy') : statusBadge('login_required')}</div>
             <p class="muted" data-i18n="gemini-description">A Google AI Pro / Ultra subscription, for Gemini CLI, Paseo or any Gemini API client. The Google sign-in stays on this server; turns route through this console and are metered per device.</p>
             ${geminiUsableAccounts.length ? `<div class="quota-list">${geminiUsage}</div>` : ''}
@@ -4987,7 +4990,7 @@ export function dashboardView({
               <label><span data-i18n="device-name">Device name</span><input disabled data-placeholder-en="Available after account enrollment" data-placeholder-zh="账号录入后即可填写" placeholder="Available after account enrollment"></label>
               <div><button type="button" disabled data-i18n="waiting-owner">Waiting for account owner</button></div>
             </div><p class="muted tiny" data-i18n="owner-add-once">An account owner adds it once below; every member can then self-serve.</p>`}
-          </article>
+          </article>` : ''}
           ${bedrockAccounts.length ? `<article class="provider-card">
             <div class="provider-title"><h2>AWS Bedrock</h2>${bedrockUsableAccounts.length ? statusBadge('healthy') : statusBadge('login_required')}</div>
             <p class="muted" data-i18n="bedrock-description">A device token in, metered Bedrock turns out — for Claude Code, Codex, or your own Converse calls. The AWS key stays on this server; each account is pinned to one region and a list of models.</p>
@@ -5010,7 +5013,7 @@ export function dashboardView({
         </div>
         ${openMode ? '<p class="muted tiny" data-i18n="member-label-note">Nobody checks the label. It only keeps two members\' device names apart.</p>' : ''}
         ${adminArea ? '' : memberDevicesView(memberDevices, csrf)}
-        ${!adminArea && memberCanAddAccounts ? memberAccountsView(accounts.filter((account) => memberAccountIds.includes(account.id)), csrf) : ''}
+        ${!adminArea && memberCanAddAccounts ? memberAccountsView(accounts.filter((account) => memberAccountIds.includes(account.id)), csrf, { geminiEnabled }) : ''}
       </section>` : ''}
 
       ${adminArea ? `<section class="admin-zone">
@@ -5062,7 +5065,7 @@ export function dashboardView({
               <button type="submit" data-i18n="register-account">Register account</button>
             </form>
           </article>
-          <article class="card split">
+          ${geminiEnabled ? `<article class="card split">
             <h2 data-i18n="add-gemini-heading">Add a Gemini (Google AI Pro / Ultra) account</h2>
             <div class="notice"><span data-i18n="add-gemini-help">Register the alias, then sign in with Google from the account's own page. The console signs in the way the Antigravity app does, since that is the only Google client consumer plans still work in. Google's terms forbid using a consumer plan through a proxy and it has suspended accounts for it; use an account you can afford to lose.</span></div>
             <form method="post" action="/accounts" class="stack" autocomplete="off" data-persist-draft="register-gemini-account">
@@ -5076,7 +5079,7 @@ export function dashboardView({
               </label>
               <button type="submit" data-i18n="register-account">Register account</button>
             </form>
-          </article>
+          </article>` : ''}
           ${bedrockEnabled ? `<article class="card split">
             <h2 data-i18n="add-bedrock-heading">Add an AWS Bedrock account</h2>
             <div class="notice"><span data-i18n="add-bedrock-help">The only provider whose key is pasted rather than authorized: a Bedrock API key is issued in the AWS console, so there is no OAuth round trip to make. It is encrypted on submission and never shown again. Registering the first one makes the Bedrock panel appear for members.</span></div>

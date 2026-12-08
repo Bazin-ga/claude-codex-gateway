@@ -240,7 +240,7 @@ function fakeGoogle() {
   return { calls, fetchImpl };
 }
 
-async function geminiConsole(t, { openMode = true } = {}) {
+async function geminiConsole(t, { openMode = true, geminiEnabled = true } = {}) {
   process.env.CREDENTIAL_CONSOLE_GEMINI_OAUTH_CLIENT_ID = 'test-client.apps.example';
   process.env.CREDENTIAL_CONSOLE_GEMINI_OAUTH_CLIENT_SECRET = 'test-secret';
   t.after(() => {
@@ -256,6 +256,7 @@ async function geminiConsole(t, { openMode = true } = {}) {
     forget() {},
   };
   const { server } = await createCredentialConsole({
+    geminiEnabled,
     store,
     home,
     usageMonitor: { snapshotForAccount: () => null, refreshAccount: async () => null, stop() {} },
@@ -304,6 +305,51 @@ test('the Gemini card shows shared pools from the proxy\'s reading and marks blo
   assert.match(html, /Not started: the 5 hours begin with the first turn/);
   assert.match(html, /<s>claude-sonnet-5-5 \(medium\)<\/s>/);
   assert.match(html, /1 <span data-i18n="gemini-pool-blocked">/);
+});
+
+test('switched off, Gemini is hidden from the pages and every Gemini route refuses', async (t) => {
+  const app = await geminiConsole(t, { geminiEnabled: false });
+  // An account left from before the switch: still listed, so it can be deleted.
+  const account = await app.store.addAccount({ provider: 'gemini', alias: 'gemini-left-behind' });
+  const flow = await app.store.beginGeminiAuthorization({ accountId: account.id, verifier: 'v', state: 's', initiatedBy: 'test' });
+  await app.store.completeGeminiAuthorization({ flowId: flow.id, refreshToken: 'rt', email: 'owner@gmail.com', projectId: 'proj-1', plan: 'pro' });
+  const { token } = await app.store.issueDeviceCredential({ accountId: account.id, memberLabel: 'member', deviceName: 'laptop' });
+
+  const first = await fetch(`${app.baseUrl}/`);
+  const cookie = first.headers.get('set-cookie').split(';')[0];
+  const html = await first.text();
+  assert.doesNotMatch(html, /<h2>Gemini<\/h2>/);
+  assert.doesNotMatch(html, /Add a Gemini \(Google AI Pro \/ Ultra\) account/);
+  assert.doesNotMatch(html, /Get Gemini setup/);
+  assert.doesNotMatch(html, /gemini-authorization"/);
+  assert.match(html, /gemini-left-behind/);
+  const csrf = html.match(/name="csrf" value="([^"]+)"/)[1];
+  const form = (fields) => ({
+    method: 'POST',
+    redirect: 'manual',
+    headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ csrf, ...fields }),
+  });
+
+  const turn = await fetch(`${app.baseUrl}/gemini/v1beta/models/gemini-3-flash:generateContent`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+  });
+  assert.equal(turn.status, 404);
+  assert.equal(app.google.calls.length, 0, 'nothing reaches Google');
+
+  const added = await fetch(`${app.baseUrl}/accounts`, form({ provider: 'gemini', alias: 'gemini-new' }));
+  assert.equal(added.status, 303);
+  assert.match(decodeURIComponent(added.headers.get('location')), /Gemini accounts are not enabled/);
+  assert.equal(app.store.state.accounts.some((entry) => entry.alias === 'gemini-new'), false);
+
+  const issued = await fetch(`${app.baseUrl}/self-service`, form({ account_id: account.id, device_name: 'phone', member_label: 'member' }));
+  assert.equal(issued.status, 303);
+  assert.match(decodeURIComponent(issued.headers.get('location')), /Gemini is not enabled/);
+
+  assert.equal((await fetch(`${app.baseUrl}/accounts/${account.id}/gemini-authorization`, { headers: { Cookie: cookie } })).status, 404);
+  assert.equal((await fetch(`${app.baseUrl}/accounts/${account.id}/gemini-authorization/start`, form({}))).status, 404);
 });
 
 test('a Gemini account is registered, signed in, issued to a device and carries turns', async (t) => {
