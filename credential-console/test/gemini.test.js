@@ -300,7 +300,7 @@ test('the Gemini card shows shared pools from the proxy\'s reading and marks blo
   assert.equal((html.match(/class="quota-window quota-pool"/g) ?? []).length, 6);
   assert.match(html, /Gemini models, shared/);
   assert.match(html, /Claude models, shared/);
-  assert.match(html, /gemini-3\.1-pro \(high \/ low\)/);
+  assert.match(html, /gemini-3\.1-pro \(low \/ high\)/);
   assert.match(html, /Not started: the 5 hours begin with the first turn/);
   assert.match(html, /<s>claude-sonnet-5-5 \(medium\)<\/s>/);
   assert.match(html, /1 <span data-i18n="gemini-pool-blocked">/);

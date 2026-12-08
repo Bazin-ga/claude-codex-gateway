@@ -242,6 +242,7 @@ pre { background: #111a17; color: #e9f2ed; border-radius: 12px; padding: 16px; o
 .quota-pool-models { margin-top: 4px; color: var(--muted); font-size: 11px; }
 .quota-pool-models summary { cursor: pointer; }
 .quota-pool-blocked { margin-top: 3px; opacity: .7; }
+@media (max-width: 720px) { .quota-grid:has(> .quota-pool) { grid-template-columns: minmax(0, 1fr); } }
 .quota-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin-top: 8px; color: var(--muted); font-size: 11px; }
 .quota-fable, .quota-reset-credits { margin-left: auto; }
 .quota-guard { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
@@ -1107,7 +1108,10 @@ function geminiModelFamilies(models) {
     if (!families.has(base)) families.set(base, []);
     if (tier) families.get(base).push(tier[2]);
   }
-  return [...families].map(([base, tiers]) => (tiers.length ? `${base} (${tiers.join(' / ')})` : base));
+  const rank = (tier) => ['low', 'medium', 'high', 'xhigh'].indexOf(tier.replace('tiered-', '')) + (tier.startsWith('tiered-') ? 10 : 0);
+  return [...families].map(([base, tiers]) => (tiers.length
+    ? `${base} (${tiers.sort((a, b) => rank(a) - rank(b)).join(' / ')})`
+    : base));
 }
 
 function geminiPoolView(pool, blocked) {
