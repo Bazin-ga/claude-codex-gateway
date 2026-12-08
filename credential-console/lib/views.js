@@ -248,10 +248,6 @@ pre { background: #111a17; color: #e9f2ed; border-radius: 12px; padding: 16px; o
 .quota-window { border-radius: 9px; padding: 9px 10px; background: #eef3ee; }
 .quota-window > span, .quota-window > small { display: block; color: var(--muted); font-size: 11px; }
 .quota-window strong { display: block; margin: 3px 0; font-size: 15px; }
-.quota-pool-models { margin-top: 4px; color: var(--muted); font-size: 11px; }
-.quota-pool-models summary { cursor: pointer; }
-.quota-pool-blocked { margin-top: 3px; opacity: .7; }
-@media (max-width: 720px) { .quota-grid:has(> .quota-pool) { grid-template-columns: minmax(0, 1fr); } }
 .quota-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin-top: 8px; color: var(--muted); font-size: 11px; }
 .quota-fable, .quota-reset-credits { margin-left: auto; }
 .quota-guard { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
@@ -1143,7 +1139,15 @@ function geminiUsageView(account, { showAccount = false } = {}) {
   const plan = usage?.plan_type ?? account.gemini?.plan ?? null;
   const blocked = new Set(account.gemini_blocked_models ?? []);
   const pools = geminiQuotaPools(windows);
-  return `<div class="quota-account">
+  // Its rules travel with the card rather than in the shared stylesheet, which
+  // every page carries: Singapore's 30-day metrics page sits a few dozen bytes
+  // under its 512 KiB ceiling (see the explainer video).
+  return `${pools.length ? `<style>
+.quota-pool-models { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.quota-pool-models summary { cursor: pointer; }
+.quota-pool-blocked { margin-top: 3px; opacity: .7; }
+@media (max-width: 720px) { .quota-grid:has(> .quota-pool) { grid-template-columns: minmax(0, 1fr); } }
+</style>` : ''}<div class="quota-account">
     ${showAccount || plan ? `<div class="quota-account-name">${showAccount ? `<strong>${escapeHtml(account.alias)}</strong>` : ''}${plan ? `<span class="badge stored">${escapeHtml(plan)}</span>` : ''}</div>` : ''}
     ${pools.length ? `<div class="quota-grid">${pools.map((pool) => geminiPoolView(pool, blocked)).join('')}</div>` : ''}
     ${pools.length ? '<div class="quota-meta"><span data-i18n="gemini-pool-weekly">Google also applies a weekly cap it does not report here; once reached, the 5-hour refills stop until the week rolls over.</span></div>' : ''}
