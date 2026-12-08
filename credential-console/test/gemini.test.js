@@ -18,7 +18,8 @@ import {
   resolveGeminiModel,
   wrapGeminiRequest,
 } from '../lib/gemini-proxy.js';
-import { geminiUsageSnapshotFrom } from '../lib/usage.js';
+import { freshestGeminiUsage, geminiUsageSnapshotFrom } from '../lib/usage.js';
+import { geminiQuotaPools } from '../lib/views.js';
 
 const MODELS = [
   { id: 'gemini-3.1-pro-high', displayName: 'Gemini 3.1 Pro (High)', remainingFraction: 0.8, resetTime: '2030-01-01T00:00:00Z' },
@@ -145,6 +146,31 @@ test('the account card lists per-model quota for Gemini and Claude models, not i
   assert.equal(snapshot.windows.find((window) => window.model === 'claude-sonnet-5-5-medium').remaining_percent, 0);
 });
 
+test('identical readings fold into one pool per family, and a split pool stays split', () => {
+  const window = (model, remaining, resets = '2030-01-01T00:00:00Z') => ({ kind: 'model', model, remaining_percent: remaining, resets_at: resets });
+  const pools = geminiQuotaPools([
+    window('gemini-4-neon-high', 64.8), window('gemini-4-neon-low', 64.8), window('gemini-3-flash', 64.8),
+    window('claude-opus-5-5-high', 100, '2030-01-01T05:00:00Z'), window('claude-sonnet-5-5-low', 100, '2030-01-01T05:00:00Z'),
+  ]);
+  assert.deepEqual(pools.map((pool) => [pool.family, pool.remaining_percent, pool.models.length]), [
+    ['gemini', 64.8, 3], ['claude', 100, 2],
+  ]);
+  const split = geminiQuotaPools([window('gemini-4-neon-high', 10), window('gemini-3-flash', 90)]);
+  assert.deepEqual(split.map((pool) => pool.models), [['gemini-4-neon-high'], ['gemini-3-flash']]);
+});
+
+test('the card shows the proxy\'s newer reading between polls, never an older one', () => {
+  const polled = { ...geminiUsageSnapshotFrom(MODELS, 'pro'), fetched_at: '2030-01-01T00:00:00.000Z' };
+  const newer = { models: MODELS.map((model) => ({ ...model, remainingFraction: 0.25 })), fetchedAtMs: Date.parse('2030-01-01T00:30:00Z') };
+  const fresh = freshestGeminiUsage(polled, newer, 'pro');
+  assert.equal(fresh.fetched_at, '2030-01-01T00:30:00.000Z');
+  assert.equal(fresh.windows.find((window) => window.model === 'gemini-3-flash').remaining_percent, 25);
+  const older = { ...newer, fetchedAtMs: Date.parse('2029-12-31T23:00:00Z') };
+  assert.equal(freshestGeminiUsage(polled, older, 'pro'), polled);
+  assert.equal(freshestGeminiUsage(polled, null, 'pro'), polled);
+  assert.equal(freshestGeminiUsage(null, { models: null, fetchedAtMs: 0 }), null);
+});
+
 test('access tokens are minted once and reused until five minutes before expiry', async () => {
   let now = 1_000_000;
   let mints = 0;
@@ -257,6 +283,28 @@ async function geminiConsole(t, { openMode = true } = {}) {
   });
   return { baseUrl, store, google, metrics, home };
 }
+
+test('the Gemini card shows shared pools from the proxy\'s reading and marks blocked models', async (t) => {
+  const app = await geminiConsole(t);
+  const account = await app.store.addAccount({ provider: 'gemini', alias: 'gemini-pools', email_label: 'owner@gmail.com' });
+  const flow = await app.store.beginGeminiAuthorization({ accountId: account.id, verifier: 'v', state: 's', initiatedBy: 'test' });
+  await app.store.completeGeminiAuthorization({ flowId: flow.id, refreshToken: 'rt', email: 'owner@gmail.com', projectId: 'proj-1', plan: 'pro' });
+  const { token } = await app.store.issueDeviceCredential({ accountId: account.id, memberLabel: 'member', deviceName: 'laptop' });
+  await app.store.addModelBlockRule({ patterns: 'claude-*-medium', messageEn: 'no', enabled: true, actor: 'test' });
+  // The usage monitor here never polls; the only reading is the one a turn makes.
+  const listed = await fetch(`${app.baseUrl}/gemini/v1beta/models`, { headers: { 'x-goog-api-key': token } });
+  assert.equal(listed.status, 200);
+  const html = await (await fetch(`${app.baseUrl}/`)).text();
+  // Two Gemini readings (80% and 100%) and one Claude reading: three pools, not
+  // five rows -- once on the member card and once in the account table.
+  assert.equal((html.match(/class="quota-window quota-pool"/g) ?? []).length, 6);
+  assert.match(html, /Gemini models, shared/);
+  assert.match(html, /Claude models, shared/);
+  assert.match(html, /gemini-3\.1-pro \(high \/ low\)/);
+  assert.match(html, /Not started: the 5 hours begin with the first turn/);
+  assert.match(html, /<s>claude-sonnet-5-5 \(medium\)<\/s>/);
+  assert.match(html, /1 <span data-i18n="gemini-pool-blocked">/);
+});
 
 test('a Gemini account is registered, signed in, issued to a device and carries turns', async (t) => {
   const app = await geminiConsole(t);
