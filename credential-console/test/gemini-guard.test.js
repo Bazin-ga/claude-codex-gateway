@@ -113,6 +113,7 @@ async function guardedConsole(t) {
     return Response.json({ response: { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] }, finishReason: 'STOP' }] } });
   };
   const { server } = await createCredentialConsole({
+    geminiEnabled: true,
     store,
     home,
     usageMonitor: { snapshotForAccount: () => null, refreshAccount: async () => null, stop() {} },
