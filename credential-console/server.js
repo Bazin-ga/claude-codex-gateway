@@ -128,6 +128,10 @@ const ADMIN_AUTH = process.env.CREDENTIAL_CONSOLE_ADMIN_AUTH ?? 'tailscale';
 // that a paste-a-key login path exists at all, and an empty registration form
 // on the other one still announces the mechanism to everyone who can reach it.
 const BEDROCK_ENABLED = process.env.CREDENTIAL_CONSOLE_BEDROCK_ENABLED === '1';
+// Gemini rides Google AI Pro / Ultra through Antigravity's sign-in, and Google
+// suspended both accounts tried that way (2026-12-01, 2026-12-08). Off unless
+// the environment opts in: pages hide it and every Gemini route refuses.
+const GEMINI_ENABLED = process.env.CREDENTIAL_CONSOLE_GEMINI_ENABLED === '1';
 // The same rule for registering a Codex account with an OpenAI API key: only the
 // console that pays for one shows the field or accepts it.
 const CODEX_API_KEY_ENABLED = process.env.CREDENTIAL_CONSOLE_CODEX_API_KEY_ENABLED === '1';
@@ -426,6 +430,7 @@ export async function createCredentialConsole(options = {}) {
   let metricsQueryWorkerInitError = null;
   // Gemini access tokens live an hour and are minted from the stored refresh
   // token on demand; the model list doubles as the account's quota reading.
+  const geminiEnabled = options.geminiEnabled ?? GEMINI_ENABLED;
   const geminiFetch = options.geminiFetchImpl ?? fetch;
   const geminiUpstreamBaseUrl = options.geminiUpstreamBaseUrl ?? GEMINI_UPSTREAM_BASE_URL;
   const geminiTokens = options.geminiTokens ?? new GeminiTokenCache({ store, fetchImpl: geminiFetch });
@@ -445,7 +450,8 @@ export async function createCredentialConsole(options = {}) {
   });
   const usageMonitor = options.usageMonitor ?? await new UsageMonitor({
     store,
-    geminiModels,
+    // Switched off, a Gemini row is not read at all: no call reaches Google.
+    geminiModels: geminiEnabled ? geminiModels : null,
     home: options.home ?? store.home ?? HOME,
     refreshIntervalMs: options.usageRefreshIntervalMs ?? USAGE_REFRESH_INTERVAL_MS,
     claudeRefreshIntervalMs: options.claudeUsageRefreshIntervalMs ?? CLAUDE_USAGE_REFRESH_INTERVAL_MS,
@@ -1574,6 +1580,10 @@ export async function createCredentialConsole(options = {}) {
     // Off means off end to end. Without this the data plane would still serve a
     // console whose UI denies the mechanism exists, and any account left behind
     // on such a console would keep working invisibly.
+    if (path.startsWith(`${GEMINI_PROXY_PREFIX}/`) && !geminiEnabled) {
+      sendJson(res, 404, { error: { code: 404, message: 'Gemini is not enabled on this gateway (本网关未开放 Gemini)', status: 'NOT_FOUND' } });
+      return;
+    }
     if (path.startsWith(`${GEMINI_PROXY_PREFIX}/`)) {
       await handleGeminiProxy(req, res, {
         store,
@@ -2189,6 +2199,7 @@ export async function createCredentialConsole(options = {}) {
         groupFilter: url.searchParams.get('group'),
         providerFilter: url.searchParams.get('provider'),
         bedrockEnabled,
+        geminiEnabled,
         codexApiKeyEnabled,
         completedDraft: COMPLETED_DRAFTS.has(completedDraft) ? completedDraft : null,
       }));
@@ -2231,6 +2242,9 @@ export async function createCredentialConsole(options = {}) {
         return;
       }
       try {
+        if (!geminiEnabled && store.accountById(String(form.account_id ?? ''))?.provider === 'gemini') {
+          throw new Error('Gemini is not enabled on this console');
+        }
         const memberLabel = memberLabelFor(session, form);
         // Optional machine handle. A member enrolling several accounts from one
         // machine can type the same machine name each time to fold them into a
@@ -2272,6 +2286,9 @@ export async function createCredentialConsole(options = {}) {
         // mechanism is still there for anyone who knows the field name.
         if (provider === 'bedrock' && !bedrockEnabled) {
           throw new Error('Bedrock accounts are not enabled on this console');
+        }
+        if (provider === 'gemini' && !geminiEnabled) {
+          throw new Error('Gemini accounts are not enabled on this console');
         }
         const emailLabel = String(form.email_label ?? '').trim().toLowerCase();
         // Claude matches this email against the authorized account before storing
@@ -2452,7 +2469,8 @@ export async function createCredentialConsole(options = {}) {
       ?? ((input) => discoverGeminiProject({ ...input, fetchImpl: geminiFetch, baseUrl: geminiUpstreamBaseUrl }));
     const geminiAccountOr404 = (id) => {
       const account = store.accountById(id);
-      if (!account || account.provider !== 'gemini') {
+      // Switched off, no account can be signed in again either.
+      if (!account || account.provider !== 'gemini' || !geminiEnabled) {
         sendHtml(res, 404, messageView('Account not found', 'Gemini account was not found.', { error: true, openMode }));
         return null;
       }

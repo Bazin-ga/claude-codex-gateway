@@ -212,6 +212,7 @@ async function bridgeConsole(t, { enabled = true } = {}) {
   };
   const metrics = [];
   const { server } = await createCredentialConsole({
+    geminiEnabled: true,
     store,
     home,
     usageMonitor: { snapshotForAccount: () => null, refreshAccount: async () => null, stop() {} },
