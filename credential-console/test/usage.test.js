@@ -197,6 +197,51 @@ test('Claude has an independent poll timer while unset preserves the legacy shar
   assert.equal(independent.claudeTimer, null);
 });
 
+test('with Claude on its own timer, the shared timer still reads Gemini as well as Codex', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const home = await mkdtemp(join(tmpdir(), 'credential-console-usage-gemini-timer-'));
+  const store = await new CredentialStore(home, { allowKeyInit: true }).init();
+  await store.addAccount({
+    provider: 'claude',
+    alias: 'claude-own-timer',
+    credential: { oauth_token: 'own-timer-test-token' },
+  });
+  const gemini = await store.addAccount({ provider: 'gemini', alias: 'gemini-shared-timer' });
+  const flow = await store.beginGeminiAuthorization({ accountId: gemini.id, verifier: 'v', state: 's', initiatedBy: 'test' });
+  await store.completeGeminiAuthorization({ flowId: flow.id, refreshToken: 'rt', email: 'owner@gmail.com', projectId: 'p' });
+  const reads = [];
+  let claudeReads = 0;
+  const monitor = new UsageMonitor({
+    store,
+    home,
+    refreshIntervalMs: 60_000,
+    claudeRefreshIntervalMs: 600_000,
+    geminiModels: {
+      modelsFor: async (accountId) => {
+        reads.push(accountId);
+        return [{ id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', remainingFraction: 0.5, resetTime: '2030-01-01T00:00:00Z' }];
+      },
+    },
+    fetchImpl: async () => {
+      claudeReads += 1;
+      return new Response(JSON.stringify({ five_hour: { utilization: 10, resets_at: null } }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  await monitor.init();
+  // Drain the start-up refresh, which reads every provider once.
+  await Promise.all([...monitor.refreshOperations]);
+  reads.length = 0;
+  claudeReads = 0;
+  t.mock.timers.tick(60_000);
+  await Promise.all([...monitor.refreshOperations]);
+  assert.deepEqual(reads, [gemini.id]);
+  assert.equal(claudeReads, 0);
+  assert.equal(monitor.snapshotForAccount(gemini.id).windows[0].remaining_percent, 50);
+  monitor.stop();
+});
+
 test('concurrent provider refreshes share one per-account fetch and keep provider schedules separate', async () => {
   const home = await mkdtemp(join(tmpdir(), 'credential-console-usage-overlap-'));
   const store = await new CredentialStore(home, { allowKeyInit: true }).init();

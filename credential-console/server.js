@@ -63,7 +63,8 @@ import { queryMetricsDataset } from './lib/metrics-page-query.js';
 import { MetricsQueryService } from './lib/metrics-query-service.js';
 import { CLIENT_CONFIG_VERSION } from './lib/client-config-version.js';
 import { buildOnboardingGuideUrl, buildOnboardingMarkdown } from './lib/onboarding.js';
-import { UsageMonitor, fetchCodexUsage } from './lib/usage.js';
+import { UsageMonitor, fetchCodexUsage, freshestGeminiUsage } from './lib/usage.js';
+import { modelBlockRuleFor } from './lib/model-block-rules.js';
 import {
   CODEX_RESET_QUOTA_CEILING,
   CodexResetError,
@@ -1163,7 +1164,9 @@ export async function createCredentialConsole(options = {}) {
         gemini_guard_live: account.provider === 'gemini' ? geminiGuard.snapshot(account.id) : null,
         active_devices: account.active_devices,
       };
-      const polledUsage = usageMonitor.snapshotForAccount(account.id);
+      const polledUsage = account.provider === 'gemini'
+        ? freshestGeminiUsage(usageMonitor.snapshotForAccount(account.id), geminiModels.peek(account.id), account.gemini?.plan ?? null)
+        : usageMonitor.snapshotForAccount(account.id);
       // What the reserve is judged on, and whether it is holding the account
       // back right now: the page has to show the same reading the gateway acts
       // on, or a held account looks like an outage.
@@ -1190,6 +1193,13 @@ export async function createCredentialConsole(options = {}) {
         usage: account.provider === 'claude'
           ? claudeQuotaSignal.merge(account.id, polledUsage)
           : codexQuotaSignal.merge(account.id, polledUsage),
+        // Which of the listed models the gateway's block rules refuse, so the
+        // card does not offer a model no request can reach.
+        gemini_blocked_models: account.provider === 'gemini'
+          ? (polledUsage?.windows ?? [])
+            .map((window) => window.model)
+            .filter((model) => model && modelBlockRuleFor(store.modelBlockRules(), model))
+          : null,
         // Estimated from recorded tokens; the key itself cannot read billing.
         api_spend: isCodexApiKeyAccount(account) ? apiSpend.get(account.id) ?? null : null,
       };
