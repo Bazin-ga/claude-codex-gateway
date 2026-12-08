@@ -217,9 +217,10 @@ function unavailableSnapshot(account, code, previous = null) {
 }
 
 /**
- * Gemini has no account-wide window: each model (in practice each model family)
- * has its own remaining fraction and reset. Every Gemini and Claude model the
- * account lists is kept as a `model` window; the card shows them by name.
+ * Gemini reports quota per model, but the models draw on shared pools: on a Pro
+ * account every Gemini model reads the same fraction and reset, and the Claude
+ * models another. Every Gemini and Claude model the account lists is kept as a
+ * `model` window; the card folds identical readings back into their pools.
  */
 export function geminiUsageSnapshotFrom(models, plan = null) {
   const windows = (Array.isArray(models) ? models : [])
@@ -239,6 +240,26 @@ export function geminiUsageSnapshotFrom(models, plan = null) {
     plan_type: plan,
     windows,
   };
+}
+
+/**
+ * The proxy re-reads the model list (and so the quota) at most every ten
+ * minutes while an account is in use. Between polls that reading is the newer
+ * one, and showing it costs no extra call to Google.
+ */
+export function freshestGeminiUsage(polled, cached, plan = null) {
+  const cachedAtMs = cached?.fetchedAtMs;
+  if (!Array.isArray(cached?.models) || !Number.isFinite(cachedAtMs) || cachedAtMs <= 0) return polled ?? null;
+  const polledAtMs = Date.parse(String(polled?.fetched_at ?? ''));
+  if (Number.isFinite(polledAtMs) && polledAtMs >= cachedAtMs) return polled ?? null;
+  try {
+    return {
+      ...geminiUsageSnapshotFrom(cached.models, plan ?? polled?.plan_type ?? null),
+      fetched_at: new Date(cachedAtMs).toISOString(),
+    };
+  } catch {
+    return polled ?? null;
+  }
 }
 
 export class UsageMonitor {
@@ -285,8 +306,12 @@ export class UsageMonitor {
     } catch (error) {
       if (error.code !== 'ENOENT') this.log('usage_cache_read_failed', { code: error.code ?? 'invalid' });
     }
+    // With Claude on its own faster timer, this one covers every other
+    // provider. It once named Codex alone, and a Gemini account was then read
+    // only at authorization: its card showed that first reading for good.
     this.timer = setInterval(() => {
-      this.refresh(this.claudeRefreshIntervalMs === null ? null : 'codex').catch(() => {});
+      const except = this.claudeRefreshIntervalMs === null ? null : 'claude';
+      this.refresh(null, { except }).catch(() => {});
     }, this.refreshIntervalMs);
     this.timer.unref();
     if (this.claudeRefreshIntervalMs !== null) {
@@ -312,12 +337,14 @@ export class UsageMonitor {
     return this.snapshots.get(accountId) ?? null;
   }
 
-  refresh(provider = null) {
-    return this.#trackRefresh(this.#refresh(provider));
+  refresh(provider = null, { except = null } = {}) {
+    return this.#trackRefresh(this.#refresh(provider, except));
   }
 
-  async #refresh(provider) {
-    const accounts = this.store.publicAccounts().filter((account) => !provider || account.provider === provider);
+  async #refresh(provider, except) {
+    const accounts = this.store.publicAccounts().filter((account) => (
+      (!provider || account.provider === provider) && account.provider !== except
+    ));
     await Promise.all(accounts.map((account) => this.#refreshAccount(account)));
     this.#pruneDeletedSnapshots();
     await this.#persist();
