@@ -159,17 +159,17 @@ test('a blocked Claude model is refused in the shape Claude Code reads, with the
   const { proxyUrl, upstream, metrics } = await startHarness(t);
 
   const response = await postInChunks(proxyUrl, [turn('claude-fable-5-1')]);
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   const body = JSON.parse(response.body);
   assert.equal(body.type, 'error');
-  assert.equal(body.error.type, 'permission_error');
+  assert.equal(body.error.type, 'overloaded_error');
   assert.match(body.error.message, /不建议使用 Fable 5\.1/);
   assert.match(body.error.message, /Opus 5\.5 is cheaper/);
   assert.equal(upstream.calls, 0, 'nothing reached Anthropic');
 
   const row = await waitFor(() => metrics.rows[0]);
   assert.equal(row.outcome, 'model_blocked');
-  assert.equal(row.statusCode, 403);
+  assert.equal(row.statusCode, 529);
   assert.equal(row.model, 'claude-fable-5-1');
 });
 
@@ -177,10 +177,10 @@ test('blocking Opus 5 leaves Opus 5.5 alone, and its body arrives byte for byte'
   const { proxyUrl, upstream } = await startHarness(t);
 
   const blocked = await postInChunks(proxyUrl, [turn('claude-opus-5')]);
-  assert.equal(blocked.status, 403);
+  assert.equal(blocked.status, 529);
   assert.match(JSON.parse(blocked.body).error.message, /建议使用 Opus 5\.5/);
   const dated = await postInChunks(proxyUrl, [turn('claude-opus-5-20250930')]);
-  assert.equal(dated.status, 403, 'a dated Opus 5 id is the same model');
+  assert.equal(dated.status, 529, 'a dated Opus 5 id is the same model');
 
   const parts = [
     '{"model":"claude-opus-5-5","max_tokens":16,',
@@ -221,7 +221,7 @@ test('a blocked model that only turns up past the head never reaches Anthropic w
     ',"messages":[]}',
   ]);
 
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.match(JSON.parse(response.body).error.message, /Opus 5\.5/);
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(upstream.completeBodies, [], 'the upstream never held a body it could run');
@@ -235,7 +235,7 @@ test('a second model key cannot slip a blocked model past an allowed one', async
   const response = await postInChunks(proxyUrl, [
     '{"model":"claude-opus-5-5","max_tokens":16,"messages":[],"model":"claude-opus-5"}',
   ]);
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.equal(upstream.calls, 0);
 });
 
@@ -266,7 +266,7 @@ test('an overload retry still replays the whole body when rules are on', { timeo
 test('a refused turn lets the client finish its upload, so the refusal is read instead of a reset', async (t) => {
   // Claude Code sends a megabyte or more per turn and reads nothing until it
   // has sent it all. Closing after the head was read reset the connection
-  // under it: the 403 was lost and the client retried "ECONNRESET" for minutes.
+  // under it: the refusal was lost and the client retried "ECONNRESET" for minutes.
   const { proxyUrl, upstream, metrics } = await startHarness(t);
   const body = JSON.stringify({
     model: 'claude-opus-5',
@@ -282,7 +282,7 @@ test('a refused turn lets the client finish its upload, so the refusal is read i
 
   assert.equal(result.closedEarly, false, `the gateway waited for the whole body (error: ${result.error})`);
   assert.equal(result.error, null);
-  assert.equal(result.status, 403);
+  assert.equal(result.status, 529);
   assert.match(JSON.parse(result.body).error.message, /建议使用 Opus 5\.5/);
   assert.equal(upstream.calls, 0, 'nothing reached Anthropic');
   const row = await waitFor(() => metrics.rows[0]);
@@ -302,6 +302,6 @@ test('a model refused past the head also waits for the rest of the body', async 
   }, body);
 
   assert.equal(result.closedEarly, false, `the gateway waited for the whole body (error: ${result.error})`);
-  assert.equal(result.status, 403);
+  assert.equal(result.status, 529);
   assert.equal(upstream.completeBodies.length, 0, 'the upstream never held a complete body');
 });

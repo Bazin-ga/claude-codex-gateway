@@ -482,7 +482,7 @@ test('the API-key tail never takes a model its guard refuses, mid-request or aft
   seen.length = 0;
   const after = await post(`${proxyUrl}/codex-api/responses`, deviceToken, { body: sol });
   assert.equal(seen.some((entry) => entry.url.startsWith('/v1/')), false);
-  assert.equal(after.status, 403);
+  assert.equal(after.status, 529);
   assert.match(JSON.parse(after.body).error.message, /only "luna" models/);
 });
 

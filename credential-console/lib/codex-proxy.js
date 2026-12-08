@@ -32,6 +32,7 @@ import {
 } from './model-gate.js';
 import {
   MODEL_POLICY_UNCHECKABLE_MESSAGE,
+  MODEL_REFUSAL_STATUS,
   anyModelBlockRuleEnabled,
   modelBlockMessage,
 } from './model-block-rules.js';
@@ -100,8 +101,8 @@ const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 10 * 60_000;
 
 /** OpenAI-shaped, because that is what a Codex client knows how to read. */
-function errorBody(type, message) {
-  return { error: { type, message, code: null, param: null } };
+function errorBody(type, message, code = null) {
+  return { error: { type, message, code, param: null } };
 }
 
 function forwardHeaders(headers) {
@@ -475,13 +476,14 @@ export async function handleCodexProxy(req, res, {
     ? 'model_blocked'
     : 'model_restricted');
   const refusalBody = (refusal) => {
+    const outcome = refusalOutcome(refusal);
+    const body = (message) => errorBody('overloaded_error', message, outcome);
     if (refusal.code === 'model_blocked') {
-      return errorBody('permission_error', modelBlockMessage(refusal.rule, refusal.model));
+      return body(modelBlockMessage(refusal.rule, refusal.model));
     }
-    if (!guardBiting) return errorBody('permission_error', MODEL_POLICY_UNCHECKABLE_MESSAGE);
-    if (guardAlwaysOn) return errorBody('permission_error', apiKeyGuardMessage(apiKeyModels));
-    return errorBody(
-      'permission_error',
+    if (!guardBiting) return body(MODEL_POLICY_UNCHECKABLE_MESSAGE);
+    if (guardAlwaysOn) return body(apiKeyGuardMessage(apiKeyModels));
+    return body(
       `account weekly quota is ${guardRemainingPercent}% remaining, below this account's ${guard.threshold_percent}% guard; only "${CODEX_GUARD_MODEL_KEYWORD}" models are allowed until it recovers `
       + `(该账号周额度剩余 ${guardRemainingPercent}%，低于设定的 ${guard.threshold_percent}% 阈值，当前仅允许含 ${CODEX_GUARD_MODEL_KEYWORD} 的模型)`,
     );
@@ -521,7 +523,7 @@ export async function handleCodexProxy(req, res, {
       // not the first — that is the one worth recording.
       const recordedModel = gatePrefix.scanner.snapshot().model ?? gatePrefix.model;
       logRefusal(refusal, recordedModel, 'head');
-      recordRejected(403, refusalOutcome(refusal), {
+      recordRejected(MODEL_REFUSAL_STATUS, refusalOutcome(refusal), {
         model: recordedModel,
         requestBytes: gatePrefix.bytes,
       });
@@ -531,7 +533,7 @@ export async function handleCodexProxy(req, res, {
       // would reset the connection, and a client still writing loses the
       // refusal to the reset and retries it as a network error.
       refuseAfterDraining(req, res, () => {
-        sendJson(res, 403, refusalBody(refusal), { Connection: 'close' });
+        sendJson(res, MODEL_REFUSAL_STATUS, refusalBody(refusal), { Connection: 'close' });
       }, { limitBytes: MAX_REQUEST_BYTES });
       return;
     }
@@ -1292,12 +1294,12 @@ export async function handleCodexProxy(req, res, {
       // Finalized before the upstream is destroyed, so the 'error' that
       // destruction raises finds the metric already written and stays quiet
       // instead of recording a 502.
-      finalizeMetric(outcome, 403);
+      finalizeMetric(outcome, MODEL_REFUSAL_STATUS);
       currentUpstreamReq?.destroy();
       requestMetadata.stream.destroy();
       if (!res.headersSent) {
         refuseAfterDraining(req, res, () => {
-          sendJson(res, 403, refusalBody(refusal), { Connection: 'close' });
+          sendJson(res, MODEL_REFUSAL_STATUS, refusalBody(refusal), { Connection: 'close' });
         }, { limitBytes: MAX_REQUEST_BYTES });
       } else if (!res.destroyed) {
         res.destroy();

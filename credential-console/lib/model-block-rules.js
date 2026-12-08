@@ -132,6 +132,18 @@ export function anyModelBlockRuleEnabled(rules) {
   return (rules ?? []).some((rule) => rule?.enabled);
 }
 
+/**
+ * The HTTP status of a refusal about the MODEL — a block rule, the Codex
+ * low-quota guard, or a body the gate cannot vouch for. 529 (overloaded), not
+ * 403: callers read a 401/403 from this gateway as a verdict on the device
+ * itself, and a client that falls back across providers then stops and asks
+ * for a fresh login instead of trying another model. The refusal is about
+ * the request's model, which another model or a later attempt can satisfy,
+ * so it is reported the way a transient upstream refusal is. Device and
+ * account refusals keep their 401/403.
+ */
+export const MODEL_REFUSAL_STATUS = 529;
+
 /** What a caller reads when a rule stops their request. */
 export function modelBlockMessage(rule, model) {
   const name = typeof model === 'string' && model ? model : 'this model';

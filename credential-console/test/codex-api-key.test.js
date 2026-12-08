@@ -259,14 +259,14 @@ test('a guarded API-key account takes exactly the configured model families', as
   };
 
   const before = await send('gpt-6.1-terra');
-  assert.equal(before.status, 403, 'without configuration Terra is refused as before');
+  assert.equal(before.status, 529, 'without configuration Terra is refused as before');
   assert.match(before.text, /only \\"luna\\" models|only "luna" models/);
 
   apiKeyModels = ['luna', 'terra'];
   assert.equal((await send('gpt-6.1-terra')).status, 200);
   assert.equal((await send('gpt-6-luna')).status, 200);
   const sol = await send('gpt-6.1-sol');
-  assert.equal(sol.status, 403);
+  assert.equal(sol.status, 529);
   assert.match(sol.text, /only \\"luna\\", \\"terra\\" models|only "luna", "terra" models/);
   assert.deepEqual(seen, ['gpt-6.1-terra', 'gpt-6-luna'], 'only allowed models reach the paid API');
   await shutdown();
