@@ -26,6 +26,7 @@ import {
 } from './model-gate.js';
 import {
   MODEL_POLICY_UNCHECKABLE_MESSAGE,
+  MODEL_REFUSAL_STATUS,
   anyModelBlockRuleEnabled,
   modelBlockMessage,
 } from './model-block-rules.js';
@@ -535,7 +536,7 @@ export async function handleClaudeProxy(req, res, {
   const refusalBody = (refusal) => ({
     type: 'error',
     error: {
-      type: 'permission_error',
+      type: 'overloaded_error',
       message: refusal.code === 'model_blocked'
         ? modelBlockMessage(refusal.rule, refusal.model)
         : MODEL_POLICY_UNCHECKABLE_MESSAGE,
@@ -574,7 +575,7 @@ export async function handleClaudeProxy(req, res, {
     if (refusal) {
       const recordedModel = gatePrefix.scanner.snapshot().model ?? gatePrefix.model;
       logRefusal(refusal, recordedModel, 'head');
-      recordRejected(403, 'model_blocked', {
+      recordRejected(MODEL_REFUSAL_STATUS, 'model_blocked', {
         model: recordedModel,
         requestBytes: gatePrefix.bytes,
       });
@@ -582,7 +583,7 @@ export async function handleClaudeProxy(req, res, {
       // read and dropped before the refusal goes out: closing on it would
       // reset the connection and lose the refusal with it.
       refuseAfterDraining(req, res, () => {
-        sendJson(res, 403, refusalBody(refusal), { Connection: 'close' });
+        sendJson(res, MODEL_REFUSAL_STATUS, refusalBody(refusal), { Connection: 'close' });
       }, { limitBytes: MAX_REQUEST_BYTES });
       return;
     }
@@ -1422,12 +1423,12 @@ export async function handleClaudeProxy(req, res, {
       // Finalized before the upstream is destroyed, so the 'error' that
       // destruction raises finds the metric already written and stays quiet
       // instead of recording a 502.
-      finalizeMetric('model_blocked', 403);
+      finalizeMetric('model_blocked', MODEL_REFUSAL_STATUS);
       if (currentUpstreamReq && !currentUpstreamReq.destroyed) currentUpstreamReq.destroy();
       requestMetadata.stream.destroy();
       if (!res.headersSent) {
         refuseAfterDraining(req, res, () => {
-          sendJson(res, 403, refusalBody(refusal), { Connection: 'close' });
+          sendJson(res, MODEL_REFUSAL_STATUS, refusalBody(refusal), { Connection: 'close' });
         }, { limitBytes: MAX_REQUEST_BYTES });
       } else if (!res.destroyed) {
         res.destroy();

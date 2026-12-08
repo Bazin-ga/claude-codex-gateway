@@ -410,7 +410,7 @@ test('a console-wide block rule refuses the pinned model too', async (t) => {
   const { proxyUrl } = await startHarness(t, { store, requestMetrics: metrics, seen });
 
   const response = await converse(proxyUrl);
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.match((await response.json()).message, /Use another model/);
   assert.equal(seen.method, undefined, 'the upstream must not be called');
   const row = await waitFor(() => metrics.rows[0]);
