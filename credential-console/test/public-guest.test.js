@@ -237,6 +237,7 @@ test('a public guest needs the passphrase and a key opened to public use', { tim
     assert.equal(refused.status, 401);
     assert.equal(refused.json.error.type, 'authentication_error');
     assert.match(refused.json.error.message, /X-Tokenshare-Passphrase/);
+    assert.equal(refused.headers.get('x-should-retry'), 'false', 'Claude Code shows it at once instead of retrying');
   }
   const codexRefused = await app.responses({ Authorization: `Bearer ${open.token}` });
   assert.equal(codexRefused.status, 401);

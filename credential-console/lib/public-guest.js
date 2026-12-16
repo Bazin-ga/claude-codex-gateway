@@ -274,13 +274,16 @@ export function createPublicGuestHandler({ settings, dispatch, log = () => {} })
       return;
     }
     const codex = route === '/codex-api/';
+    // `x-should-retry: false`: Claude Code otherwise retries a 401 about ten
+    // times over several minutes before showing why, and every retry counts
+    // against the address's wrong-passphrase allowance.
     const refuse = (status, type, message, headers = {}) => refuseAfterDraining(req, res, () => sendJson(
       res,
       status,
       codex
         ? { error: { type, message } }
         : { type: 'error', error: { type, message } },
-      headers,
+      { 'x-should-retry': 'false', ...headers },
     ), { limitBytes: 64 * 1024 * 1024 });
 
     if (tooManyFailures(ip)) {
