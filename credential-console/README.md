@@ -741,9 +741,12 @@ dollar allowance, without being handed an ordinary device credential. The **Gues
    Overview tab. A private account in the pool admits guest keys in addition to its listed
    machines, so a private account with no machines listed serves guests only.
 2. **Issues a key.** A key has a name, an allowance in US dollars, and one pool account per
-   provider (leave a provider out and the key cannot use it). The secret is shown once, together
-   with the Claude Code and Codex settings to paste; only its digest is stored. The same secret
-   works on `/claude` and on `/codex-api`.
+   provider (leave a provider out and the key cannot use it; the dropdowns start on "not on this
+   key"). The secret is shown together with the Claude Code and Codex settings to paste. It is
+   looked up by digest and also kept sealed with the master key, so **View key** on the key's row
+   shows the same page again (each look is audited); **New key** replaces the secret, keeping the
+   allowance, spend and models. A key issued before secrets were kept can only be replaced. The
+   same secret works on `/claude` and on `/codex-api`.
 3. **Tops a key up or revokes it.** The allowance is a one-time total, not a monthly one: a top-up
    adds to it, nothing resets it. Revoking is permanent and takes effect on the next request.
 
@@ -761,6 +764,14 @@ Claude account's owner reserve, the Codex credit guard and quota failover all ap
 follows the home account's own backup chain — list only pool accounts there if guests must never
 land on a team account. One thing differs: a guest token is accepted by the two subscription
 gateways only; the direct `/relay/v1` route, Bedrock and the machine-control API answer `401`.
+
+A guest can ask about their own key at `<base>/key-info` on either route (`/claude/key-info`,
+`/codex-api/key-info`), with the key as `Authorization: Bearer` or `x-api-key`: the allowance,
+spend and remaining dollars, and the models it can use with their list prices per million tokens
+(`lib/guest-info.js`). The subscription models listed are `GUEST_DEFAULT_MODELS` there, or
+`CREDENTIAL_CONSOLE_GUEST_CLAUDE_MODELS` / `CREDENTIAL_CONSOLE_GUEST_CODEX_MODELS`
+(comma-separated), minus anything a block rule stops; they are a guide, not a gate. A member's
+device token gets `404`, an unknown or revoked key `401`.
 
 ### Third-party models on a guest key
 
@@ -785,7 +796,10 @@ With `CREDENTIAL_CONSOLE_PUBLIC_GUEST_PORT`, `CREDENTIAL_CONSOLE_PUBLIC_GUEST_UR
 origin) and `CREDENTIAL_CONSOLE_PUBLIC_GUEST_PASSPHRASE` all set, the console opens a second
 listener on `127.0.0.1:<port>` for a TLS reverse proxy on a public address to forward to
 (`lib/public-guest.js`). Only `/claude/…` and `/codex-api/…` pass, plus a page at `/` that asks for
-the passphrase and then shows the settings template; every other path is `404`. Each request must
+the passphrase and then shows a full guide (install, Claude Code and Codex settings for
+macOS/Linux and PowerShell, choosing a model, `key-info`, common errors) with a form that looks a
+key up — its allowance and models, and the settings filled in with it; every other path is `404`.
+A failed lookup counts as a wrong passphrase. Each request must
 carry the passphrase in `X-Tokenshare-Passphrase` (removed before the request goes on), and its
 token must be a guest key marked for public use — when issued, or later with the key's
 **Allow public use** button. A member's device token is refused there even with the passphrase.

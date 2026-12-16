@@ -7,9 +7,10 @@
  * listener, still on loopback, that a TLS reverse proxy on the public address
  * forwards to. It is deliberately narrow:
  *
- *   - only the two subscription routes (`/claude/…`, `/codex-api/…`) pass, and
- *     a page at `/` that explains the setup; no console page, no login, no
- *     machine control, no third-party models, no Bedrock;
+ *   - only the two subscription routes (`/claude/…`, `/codex-api/…`, which
+ *     include `key-info`, see lib/guest-info.js) pass, and a page at `/` that
+ *     explains the setup and looks a key up; no console page, no login, no
+ *     machine control, no Bedrock;
  *   - every request must carry the shared passphrase in a header (or, for the
  *     page, in its form), checked before anything else;
  *   - behind the passphrase the token must be a guest key an administrator
@@ -146,6 +147,18 @@ button{flex:0 0 auto;font:inherit;font-weight:700;padding:10px 20px;border:0;bor
 button:hover{background:#124333}
 pre{background:#132019;color:#e6efe9;padding:14px 16px;border-radius:12px;overflow:auto;font-size:13px;white-space:pre}
 code{background:#eef2ec;padding:1px 6px;border-radius:5px}
+p{margin:8px 0}.small{font-size:13px}ul{padding-left:20px}li{margin:6px 0}
+h3{font-size:15px;margin:18px 0 6px}
+details{margin:8px 0}summary{cursor:pointer;color:#1f6b4f;font-weight:650;font-size:13px}
+.keycard{margin-top:14px;padding:16px;border:1px solid #d9dfd7;border-radius:14px;background:#f7f9f4}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.facts div{display:grid;gap:2px}.facts span{font-size:12px}.facts strong{font-size:17px;overflow-wrap:anywhere}
+.ok{color:#1f6b4f}.bad{color:#a33a31}
+.table{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e3e8e1;vertical-align:top}th{font-size:12px;color:#60706a}
+.num{text-align:right;white-space:nowrap}
+td code{background:none;padding:0;overflow-wrap:anywhere}
+.tag{font-size:11px;padding:1px 6px;border-radius:999px}.tag.off{background:#fbeceb;color:#a33a31}
 @media (max-width:480px){main{margin:28px auto}.card{padding:22px 18px}button{flex:1 1 100%}}`;
 
 function page(body) {
@@ -165,20 +178,113 @@ ${error ? '<p class="error" role="alert">口令不正确。 Wrong passphrase.</p
 </form>`);
 }
 
-function guide(settings) {
-  const setup = publicGuestSetup(settings);
-  const pre = (text) => `<pre>${escapeHtml(text)}</pre>`;
-  return page(`<h1>使用说明 · How to connect</h1>
-<p class="muted">把 <code>&lt;KEY&gt;</code> 换成发给你的访客 Key。每个请求都要同时带上 Key 和访问口令（下面的配置已经包含口令）。<br>
-Replace <code>&lt;KEY&gt;</code> with the guest key you were given. Every request needs both the key and the passphrase; the settings below include the passphrase.</p>
-<h2>Claude Code</h2>
-<p class="muted">在启动 Claude Code 的 shell 里执行 · Run in the shell that starts Claude Code:</p>
-${pre(setup.claude)}
-<h2>Codex</h2>
-<p class="muted">写入 <code>~/.codex/config.toml</code>（第一行放在所有 [section] 之前）· Add to <code>~/.codex/config.toml</code>, first line above any [section]:</p>
-${pre(setup.codexConfig)}
-<p class="muted">然后 · Then:</p>
-${pre(setup.codexEnv)}`);
+const pre = (text) => `<pre>${escapeHtml(text)}</pre>`;
+const money = (usd) => `$${Number(usd || 0).toFixed(Math.abs(usd) > 0 && Math.abs(usd) < 1 ? 4 : 2)}`;
+const perM = (value) => (value === null || value === undefined ? '—' : `$${Number(value)}`);
+const KIND_LABEL = Object.freeze({
+  claude: 'Claude Code',
+  codex: 'Codex',
+  third_party: 'Claude Code / Codex',
+});
+
+/** The same commands for Windows PowerShell. */
+function powershell(text) {
+  return String(text).split('\n').map((line) => {
+    const match = /^export ([A-Z_]+)='(.*)'$/.exec(line);
+    return match ? `$env:${match[1]}='${match[2].replaceAll("'\\''", "''")}'` : line;
+  }).join('\n');
+}
+
+/** A key's facts and models, as the page shows them after a lookup. */
+function keyCard(info) {
+  const rows = info.models.map((model) => `<tr>
+<td><code>${escapeHtml(model.id)}</code>${model.kind === 'third_party' && !model.available ? ' <span class="tag off">暂不可用</span>' : ''}</td>
+<td>${escapeHtml(KIND_LABEL[model.kind] ?? model.kind)}</td>
+<td class="num">${perM(model.price?.input_usd_per_m)}</td>
+<td class="num">${perM(model.price?.output_usd_per_m)}</td>
+</tr>`).join('');
+  return `<section class="keycard">
+<div class="facts">
+<div><span class="muted">Key</span><strong>${escapeHtml(info.name)}</strong></div>
+<div><span class="muted">剩余额度 · Remaining</span><strong class="${info.status === 'active' ? 'ok' : 'bad'}">${money(info.remaining_usd)}</strong></div>
+<div><span class="muted">总额度 · Allowance</span><strong>${money(info.allowance_usd)}</strong></div>
+<div><span class="muted">已用 · Spent</span><strong>${money(info.spent_usd)}</strong></div>
+</div>
+${info.status === 'active' ? '' : '<p class="error">额度已用完，请联系发放 Key 的管理员充值。 The allowance is used up; ask the administrator for a top-up.</p>'}
+<h3>可用模型 · Models</h3>
+${rows ? `<div class="table"><table><thead><tr><th>模型 · Model</th><th>客户端 · Client</th><th class="num">输入 · Input</th><th class="num">输出 · Output</th></tr></thead><tbody>${rows}</tbody></table></div>
+<p class="muted small">价格为美元 / 百万 token（官方 API 标价），花费从额度里按此估算扣除。 Prices are US dollars per million tokens, at list price; spend is deducted from the allowance at these rates.</p>` : '<p class="muted">这个 Key 当前没有可用模型。</p>'}
+</section>`;
+}
+
+/**
+ * The setup page behind the passphrase. With `info` (a key the guest looked
+ * up) the settings carry that key and its default model; without, a
+ * placeholder.
+ */
+function guide(settings, { info = null, token = null, keyError = false } = {}) {
+  const relay = info ? info.models.filter((model) => model.kind === 'third_party').map((model) => model.id) : [];
+  const usable = (provider) => !info || info.accounts[provider] || relay.length > 0;
+  const defaultModel = (provider) => (info && !info.accounts[provider] ? relay[0] ?? null : null);
+  const claudeSetup = publicGuestSetup({ ...settings, token, providers: usable('claude') ? ['claude'] : [], model: defaultModel('claude') });
+  const codexSetup = publicGuestSetup({ ...settings, token, providers: usable('codex') ? ['codex'] : [], model: defaultModel('codex') });
+  const shown = token ?? '<KEY>';
+  const header = `${PUBLIC_GUEST_PASSPHRASE_HEADER_DISPLAY}: ${settings.passphrase}`;
+  const curlInfo = `curl -s ${settings.url}/claude/key-info \\\n  -H 'Authorization: Bearer ${shown}' \\\n  -H '${header}'`;
+  const curlMessage = `curl -s ${settings.url}/claude/v1/messages \\\n  -H 'Authorization: Bearer ${shown}' \\\n  -H '${header}' \\\n  -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \\\n  -d '{"model":"${relay[0] ?? 'claude-sonnet-5-5'}","max_tokens":256,"messages":[{"role":"user","content":"hello"}]}'`;
+  const exampleModel = relay[0] ?? (info?.models[0]?.id ?? 'claude-sonnet-5-5');
+  return page(`<h1>使用说明 · How to use</h1>
+<p>这里是 Token Share 的公网入口。你需要两样东西：<strong>管理员私发给你的访客 Key</strong>，和刚才输入的<strong>访问口令</strong>。每个请求都必须同时带上这两样，下面的配置已经把口令写好了。</p>
+<p class="muted small">This is the public entrance. You need the guest key an administrator sent you and the passphrase you just entered; every request must carry both, and the settings below already include the passphrase.</p>
+
+<h2>1. 查询我的 Key · Check your key</h2>
+<p class="muted small">输入 Key 后可以看到剩余额度、可用模型和价格，下面的配置也会自动填好你的 Key。Key 只用于本次查询，不会被保存在浏览器里。</p>
+<form method="post" action="/" autocomplete="off" class="lookup">
+<input type="hidden" name="passphrase" value="${escapeHtml(settings.passphrase)}">
+<input type="password" name="key" required placeholder="sk-ant-api03-…" aria-label="Guest key" spellcheck="false"${token ? ` value="${escapeHtml(token)}"` : ''}>
+<button type="submit">查询 · Look up</button>
+</form>
+${keyError ? '<p class="error" role="alert">Key 无效、已吊销，或没有开放公网使用。 Unknown or revoked key, or not opened to public use.</p>' : ''}
+${info ? keyCard(info) : ''}
+
+<h2>2. 安装客户端 · Install a client</h2>
+<p class="muted small">需要 Node.js 18 及以上。两者装一个即可。 Node.js 18+; either client is enough.</p>
+${pre('npm install -g @anthropic-ai/claude-code   # Claude Code\nnpm install -g @openai/codex                # Codex')}
+
+${claudeSetup.claude ? `<h2>3. 配置 Claude Code</h2>
+<p class="muted small">macOS / Linux：在要启动 Claude Code 的终端里执行（想长期生效就把 <code>export</code> 几行写进 <code>~/.zshrc</code> 或 <code>~/.bashrc</code>）。 Run in the terminal that starts Claude Code.</p>
+${pre(claudeSetup.claude)}
+<details><summary>Windows PowerShell</summary>${pre(powershell(claudeSetup.claude))}</details>
+<p class="muted small">如果 Claude Code 提示已登录其他账号（auth conflict），在 Claude Code 里输入 <code>/logout</code> 后重新打开。</p>` : ''}
+
+${codexSetup.codexConfig ? `<h2>4. 配置 Codex</h2>
+<p class="muted small">把下面内容写进 <code>~/.codex/config.toml</code>（Windows 是 <code>%USERPROFILE%\\.codex\\config.toml</code>）。开头的 <code>model_provider</code>${defaultModel('codex') ? ' / <code>model</code>' : ''} 必须放在文件里所有 <code>[section]</code> 之前。 Add to ~/.codex/config.toml; the first line(s) go above any [section].</p>
+${pre(codexSetup.codexConfig)}
+<p class="muted small">然后带着 Key 启动 Codex · Then start Codex with the key:</p>
+${pre(codexSetup.codexEnv)}
+<details><summary>Windows PowerShell</summary>${pre(powershell(codexSetup.codexEnv))}</details>` : ''}
+
+<h2>5. 选择模型 · Choosing a model</h2>
+<ul>
+<li>Claude Code：在对话里输入 <code>/model ${escapeHtml(exampleModel)}</code>，或启动时 <code>claude --model ${escapeHtml(exampleModel)}</code>。</li>
+<li>Codex：启动时 <code>codex -m 模型名</code>，或在 config.toml 开头写 <code>model = "模型名"</code>。</li>
+<li>能用哪些模型以第 1 步查询结果为准；第三方模型（例如 DeepSeek）在两个客户端里都能用。 Use the models listed in step 1; third-party models work in both clients.</li>
+</ul>
+
+<h2>6. 用命令行查询额度和模型 · Query from the command line</h2>
+<p class="muted small">返回 JSON：<code>remaining_usd</code> 剩余额度，<code>spent_usd</code> 已用，<code>models</code> 可用模型及价格（美元 / 百万 token）。</p>
+${pre(curlInfo)}
+<details><summary>直接调用 API 的例子 · Calling the API directly</summary>
+<p class="muted small">接口与 Anthropic Messages API 相同，地址换成 <code>${escapeHtml(settings.url)}/claude</code>；OpenAI Responses 风格的接口在 <code>${escapeHtml(settings.url)}/codex-api</code>。</p>
+${pre(curlMessage)}</details>
+
+<h2>7. 常见问题 · Troubleshooting</h2>
+<ul>
+<li><strong>401</strong>：缺少口令或口令错误，或 Key 无效 / 已吊销 / 没有开放公网使用。检查请求头 <code>${escapeHtml(PUBLIC_GUEST_PASSPHRASE_HEADER_DISPLAY)}</code> 和 Key。</li>
+<li><strong>403</strong>：额度已用完（联系管理员充值），或请求的模型不在这个 Key 上（换成第 1 步列出的模型）。</li>
+<li><strong>429</strong>：短时间内口令或 Key 错太多次，等 10 分钟再试。</li>
+<li>花费按官方 API 标价估算；额度用完时正在进行的请求仍会完成。 Spend is estimated at list price.</li>
+</ul>`);
 }
 
 function readSmallForm(req) {
@@ -209,7 +315,7 @@ function readSmallForm(req) {
  * The request handler for the public listener. `dispatch(req, res)` is the
  * console's own handler; only requests that passed every check reach it.
  */
-export function createPublicGuestHandler({ settings, dispatch, log = () => {} }) {
+export function createPublicGuestHandler({ settings, dispatch, describeKey = () => null, log = () => {} }) {
   const failures = new Map();
 
   const tooManyFailures = (ip) => {
@@ -267,7 +373,24 @@ export function createPublicGuestHandler({ settings, dispatch, log = () => {} })
           sendHtml(res, 401, passphraseForm({ error: true }), { 'Cache-Control': 'no-store' });
           return;
         }
-        sendHtml(res, 200, guide(settings), { 'Cache-Control': 'no-store' });
+        const token = String(form.get('key') ?? '').trim();
+        if (!token) {
+          sendHtml(res, 200, guide(settings), { 'Cache-Control': 'no-store' });
+          return;
+        }
+        let info = null;
+        try {
+          info = token.length <= 256 ? describeKey(token) : null;
+        } catch (error) {
+          log('public_guest_key_lookup_failed', { code: error?.code ?? error?.name ?? 'unknown' });
+        }
+        if (!info) {
+          countFailure(ip);
+          log('public_guest_key_lookup_refused', { ip });
+          sendHtml(res, 401, guide(settings, { keyError: true }), { 'Cache-Control': 'no-store' });
+          return;
+        }
+        sendHtml(res, 200, guide(settings, { info, token }), { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
         return;
       }
       sendText(res, 405, 'method not allowed\n', 'text/plain; charset=utf-8', { Allow: 'GET, HEAD, POST' });
