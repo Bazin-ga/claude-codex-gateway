@@ -3205,6 +3205,7 @@ export class CredentialStore {
       revoked_at: key.revoked_at ?? null,
       revoked_by: key.revoked_by ?? null,
       public_access: key.public_access === true,
+      token_viewable: Boolean(key.token_sealed),
       devices,
     };
   }
@@ -3264,7 +3265,8 @@ export class CredentialStore {
    * Issue a guest key: one secret, one device per provider it may use, and a
    * dollar allowance. `accountIds` names the guest-pool account each provider
    * starts on; a provider left out is one the key cannot use. The token is
-   * returned once and only its digest is kept.
+   * kept as a digest for lookups and sealed with the master key so that an
+   * administrator can show it again.
    */
   async createGuestKey({
     name,
@@ -3326,6 +3328,9 @@ export class CredentialStore {
         name: keyName,
         note: String(note ?? '').trim().slice(0, GUEST_KEY_MAX_NOTE),
         token_sha256: sha256(token),
+        // Kept, encrypted like an account credential, so that an administrator
+        // can show the key again later (revealGuestKeyToken).
+        token_sealed: encryptJson(this.masterKey, { token }, `guest:${id}:token:v1`),
         devices: deviceIds,
         budget_micro_usd: budgetMicroUsd,
         spent_micro_usd: 0,
@@ -3405,6 +3410,75 @@ export class CredentialStore {
     if (!isGuestDevice(device)) return [];
     const key = this.#guestKey(device.guest_key_id);
     return key && !key.revoked_at ? guestRelayModelList(key) : [];
+  }
+
+  /**
+   * A guest key's token, for an administrator to see again. Every look is
+   * audited. A key issued before tokens were kept has none: null.
+   */
+  async revealGuestKeyToken(id, { actor = null } = {}) {
+    return this.serialized(async () => {
+      const key = this.#guestKey(id);
+      if (!key) throw new Error('guest key not found');
+      if (key.revoked_at) throw new Error('this guest key is revoked');
+      if (!key.token_sealed) return { key: this.#publicGuestKey(key), token: null };
+      const { token } = decryptJson(this.masterKey, key.token_sealed, `guest:${key.id}:token:v1`);
+      if (typeof token !== 'string' || !secretMatches(token, key.token_sha256)) {
+        throw new Error('the stored key does not match; issue a new one');
+      }
+      const auditLength = this.state.audit.length;
+      this.audit('guest_key_token_viewed', { guest_key_id: key.id, actor: auditActor(actor) });
+      try {
+        await this.persist();
+      } catch (error) {
+        this.state.audit.length = auditLength;
+        throw error;
+      }
+      return { key: this.#publicGuestKey(key), token };
+    });
+  }
+
+  /**
+   * Give a guest key a new token. The old one stops working at once; the
+   * allowance, spend, accounts and models stay. The way to recover a key
+   * issued before tokens were kept.
+   */
+  async rotateGuestKeyToken(id, { actor = null } = {}) {
+    return this.serialized(async () => {
+      const key = this.#guestKey(id);
+      if (!key) throw new Error('guest key not found');
+      if (key.revoked_at) throw new Error('this guest key is revoked');
+      const token = `sk-ant-api03-${randomToken(32)}`;
+      const before = { token_sha256: key.token_sha256, token_sealed: key.token_sealed };
+      key.token_sha256 = sha256(token);
+      key.token_sealed = encryptJson(this.masterKey, { token }, `guest:${key.id}:token:v1`);
+      const auditLength = this.state.audit.length;
+      this.audit('guest_key_token_rotated', { guest_key_id: key.id, actor: auditActor(actor) });
+      try {
+        await this.persist();
+      } catch (error) {
+        key.token_sha256 = before.token_sha256;
+        if (before.token_sealed === undefined) delete key.token_sealed;
+        else key.token_sealed = before.token_sealed;
+        this.state.audit.length = auditLength;
+        throw error;
+      }
+      return { key: this.#publicGuestKey(key), token };
+    });
+  }
+
+  /**
+   * The guest key a token belongs to, as an administrator sees it, or null.
+   * Through the public entrance only a key opened to public use counts.
+   * Revoked keys are not found.
+   */
+  guestKeyByToken(token, { publicEntrance = false } = {}) {
+    if (typeof token !== 'string' || !token) return null;
+    const key = this.#guestKeys().find(
+      (entry) => !entry.revoked_at && secretMatches(token, entry.token_sha256),
+    );
+    if (!key || (publicEntrance && key.public_access !== true)) return null;
+    return this.#publicGuestKey(key);
   }
 
   /**

@@ -860,7 +860,9 @@ test('the guest keys tab lists the pool, issues a key once, tops it up and revok
   assert.equal(page.body.match(/data-i18n="guest-pool-add"/g).length, 2);
   // Only pool accounts are offered as a key's account.
   assert.doesNotMatch(page.body, new RegExp(`<option value="${app.accounts.claudeTeam.id}"`));
-  assert.match(page.body, new RegExp(`<option value="${app.accounts.claudeGuest.id}" selected>claude-guest</option>`));
+  // Nothing is preselected: an account is only on a key when it is chosen.
+  assert.match(page.body, new RegExp(`<option value="${app.accounts.claudeGuest.id}">claude-guest</option>`));
+  assert.doesNotMatch(page.body, /<select name="(claude|codex)_account_id"[^>]*>[\s\S]*?<option value="[^"]+" selected>/);
 
   // Opening and closing the pool.
   const opened = await app.post('/guests/pool', { account_id: app.accounts.claudeTeam.id, enabled: '1' });
@@ -955,6 +957,8 @@ test('in password mode guest keys are an administrator matter', { timeout: 30_00
     ['/guests/pool', { account_id: app.accounts.claudeTeam.id, enabled: '1' }],
     ['/guests/anything/top-up', { amount: '100' }],
     ['/guests/anything/revoke', {}],
+    ['/guests/anything/token', {}],
+    ['/guests/anything/rotate', {}],
   ]) {
     const refused = await app.post(path, fields);
     assert.equal(refused.response.status, 403, path);
@@ -972,4 +976,120 @@ test('in password mode guest keys are an administrator matter', { timeout: 30_00
   const [key] = app.store.publicGuestKeys();
   assert.equal(key.created_by, 'admin:root');
   assert.equal(app.store.state.audit.find((entry) => entry.event === 'guest_key_created').actor, 'admin:root');
+});
+
+test('an administrator can show a guest key again, or replace it', { timeout: 30_000 }, async (t) => {
+  const app = await consoleFixture(t);
+  const created = await app.post('/guests', { name: 'dora', budget: '7', claude_account_id: app.accounts.claudeGuest.id });
+  const token = created.body.match(/<pre id="guest-key-token">([^<]+)<\/pre>/)[1];
+  const [key] = app.store.publicGuestKeys();
+  assert.equal(key.token_viewable, true);
+  // Sealed, not stored in the clear.
+  assert.equal(JSON.stringify(app.store.state).includes(token), false);
+
+  const listed = await app.request('/guests');
+  assert.equal(listed.body.includes(token), false);
+  assert.match(listed.body, new RegExp(`action="/guests/${key.id}/token"`));
+  assert.match(listed.body, new RegExp(`action="/guests/${key.id}/rotate"`));
+
+  const viewed = await app.post(`/guests/${key.id}/token`);
+  assert.equal(viewed.response.status, 200);
+  assert.match(viewed.response.headers.get('cache-control') ?? '', /no-store/);
+  assert.equal(viewed.body.match(/<pre id="guest-key-token">([^<]+)<\/pre>/)[1], token);
+  assert.match(viewed.body, /data-i18n="guest-viewed-notice"/);
+  assert.match(viewed.body, /key-info/);
+  assert.equal(app.store.state.audit.filter((entry) => entry.event === 'guest_key_token_viewed').length, 1);
+
+  const rotated = await app.post(`/guests/${key.id}/rotate`);
+  assert.equal(rotated.response.status, 200);
+  const fresh = rotated.body.match(/<pre id="guest-key-token">([^<]+)<\/pre>/)[1];
+  assert.notEqual(fresh, token);
+  assert.match(rotated.body, /data-i18n="guest-rotated-notice"/);
+  assert.equal(app.store.deviceByToken(token, 'claude'), null, 'the old key stops at once');
+  assert.equal(app.store.deviceByToken(fresh, 'claude').name, 'dora');
+  assert.equal((await app.post(`/guests/${key.id}/token`)).body.match(/<pre id="guest-key-token">([^<]+)<\/pre>/)[1], fresh);
+  assert.equal(app.store.publicGuestKeys()[0].budget_micro_usd, 7 * USD, 'the allowance stays');
+
+  // A key from before tokens were kept cannot be shown, only replaced.
+  delete app.store.state.guest_keys[0].token_sealed;
+  const legacy = await app.request('/guests');
+  assert.doesNotMatch(legacy.body, new RegExp(`action="/guests/${key.id}/token"`));
+  assert.match(legacy.body, /data-i18n="guest-token-legacy"/);
+  const refused = await app.post(`/guests/${key.id}/token`);
+  assert.equal(refused.response.status, 303);
+  assert.match(decodeURIComponent(refused.response.headers.get('location')), /issued before keys were kept/);
+  const replaced = await app.post(`/guests/${key.id}/rotate`);
+  assert.equal(replaced.response.status, 200);
+  assert.equal(app.store.publicGuestKeys()[0].token_viewable, true);
+
+  // A revoked key is neither shown nor replaced.
+  await app.post(`/guests/${key.id}/revoke`);
+  for (const path of [`/guests/${key.id}/token`, `/guests/${key.id}/rotate`]) {
+    const after = await app.post(path);
+    assert.equal(after.response.status, 303);
+    assert.match(decodeURIComponent(after.response.headers.get('location')), /revoked/);
+  }
+});
+
+test('a guest key describes itself at key-info on both routes', { timeout: 30_000 }, async (t) => {
+  const app = await consoleFixture(t);
+  const { token } = await app.store.createGuestKey({
+    name: 'erin',
+    budgetMicroUsd: 10 * USD,
+    accountIds: { claude: app.accounts.claudeGuest.id },
+    actor: 'test',
+  });
+  const [key] = app.store.publicGuestKeys();
+  app.store.chargeGuestKey(key.id, { provider: 'claude', microUsd: 2_500_000 });
+  const base = (await app.request('/')).response.url.replace(/\/$/, '');
+  const get = async (path, headers = {}, method = 'GET') => {
+    const response = await fetch(`${base}${path}`, { method, headers });
+    const text = await response.text();
+    return { status: response.status, headers: response.headers, json: text ? JSON.parse(text) : null };
+  };
+
+  for (const path of ['/claude/key-info', '/codex-api/key-info']) {
+    const info = await get(path, { Authorization: `Bearer ${token}` });
+    assert.equal(info.status, 200, path);
+    assert.match(info.headers.get('cache-control'), /no-store/);
+    assert.equal(info.json.name, 'erin');
+    assert.equal(info.json.status, 'active');
+    assert.equal(info.json.allowance_usd, 10);
+    assert.equal(info.json.spent_usd, 2.5);
+    assert.equal(info.json.remaining_usd, 7.5);
+    assert.deepEqual(info.json.accounts, { claude: true, codex: false });
+    assert.ok(info.json.models.length > 0);
+    assert.ok(info.json.models.every((model) => model.kind === 'claude'), 'no Codex account, no Codex models');
+    assert.ok(info.json.models.find((model) => model.id === 'claude-sonnet-5-5').price.output_usd_per_m > 0);
+  }
+  assert.equal((await get('/claude/key-info', { 'X-Api-Key': token })).status, 200);
+
+  // A blocked model is not offered.
+  const before = await get('/claude/key-info', { Authorization: `Bearer ${token}` });
+  assert.equal(before.json.models.some((model) => model.id.startsWith('claude-fable')), true);
+  await app.store.addModelBlockRule({ patterns: 'claude-fable*', messageZh: '不开放', messageEn: 'closed', enabled: true, actor: 'test' });
+  const filtered = await get('/claude/key-info', { Authorization: `Bearer ${token}` });
+  assert.equal(filtered.json.models.some((model) => model.id.startsWith('claude-fable')), false);
+
+  const unknown = await get('/claude/key-info', { Authorization: 'Bearer sk-ant-api03-nope' });
+  assert.equal(unknown.status, 401);
+  assert.equal(unknown.json.type, 'error');
+  assert.equal((await get('/codex-api/key-info')).json.error.type, 'authentication_error');
+  assert.equal((await get('/claude/key-info', { Authorization: `Bearer ${token}` }, 'POST')).status, 405);
+
+  const member = await app.store.issueDeviceCredential({
+    accountId: app.accounts.claudeGuest.id,
+    memberLabel: 'member@example.com',
+    deviceName: 'laptop',
+    machineId: 'machine-bbbbbbbbbbbbbbbb',
+  });
+  assert.equal((await get('/claude/key-info', { Authorization: `Bearer ${member.token}` })).status, 404);
+
+  app.store.chargeGuestKey(key.id, { provider: 'claude', microUsd: 9 * USD });
+  const spent = await get('/claude/key-info', { Authorization: `Bearer ${token}` });
+  assert.equal(spent.json.status, 'exhausted');
+  assert.equal(spent.json.remaining_usd, 0);
+  await app.store.revokeGuestKey(key.id, { actor: 'test' });
+  assert.equal((await get('/claude/key-info', { Authorization: `Bearer ${token}` })).status, 401);
+  await app.store.flushGuestSpend();
 });

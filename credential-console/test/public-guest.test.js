@@ -415,3 +415,58 @@ test('without the entrance configured the tab says so and nothing listens', { ti
   const page = await fetch(`${url}/guests`, { headers: { 'Tailscale-User-Login': 'member@example.com' } });
   assert.match(await page.text(), /data-i18n="guest-public-off"/);
 });
+
+test('a public guest can look the key up, on the page and at key-info', { timeout: 30_000 }, async (t) => {
+  const app = await entrance(t);
+  const open = await app.issue('open-key', true);
+  const closed = await app.issue('closed-key', false);
+
+  // key-info is behind the passphrase like everything else, and answers only
+  // to a key opened to public use.
+  assert.equal((await app.call('/claude/key-info', { headers: { Authorization: `Bearer ${open.token}` } })).status, 401);
+  const info = await app.call('/claude/key-info', { headers: { ...pass, Authorization: `Bearer ${open.token}` } });
+  assert.equal(info.status, 200);
+  assert.equal(info.json.name, 'open-key');
+  assert.equal(info.json.remaining_usd, 20);
+  assert.equal(info.json.public_access, true);
+  assert.ok(info.json.models.some((model) => model.kind === 'claude'));
+  assert.ok(info.json.models.some((model) => model.kind === 'codex'));
+  const codexInfo = await app.call('/codex-api/key-info', { headers: { ...pass, Authorization: `Bearer ${open.token}` } });
+  assert.equal(codexInfo.status, 200);
+  assert.equal((await app.call('/claude/key-info', { headers: { ...pass, Authorization: `Bearer ${closed.token}` } })).status, 401);
+  assert.equal((await app.call('/claude/key-info', { headers: { ...pass, Authorization: `Bearer ${app.member.token}` } })).status, 401);
+  assert.equal(app.seen.length, 0, 'key-info never goes upstream');
+
+  // The page: a full guide, and with a key the guide is filled in.
+  const post = (fields) => app.call('/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(fields).toString(),
+  });
+  const guide = await post({ passphrase: PASSPHRASE });
+  assert.equal(guide.status, 200);
+  for (const section of [/查询我的 Key/, /安装客户端/, /npm install -g @anthropic-ai\/claude-code/, /Windows PowerShell/, /\/claude\/key-info/, /常见问题/]) {
+    assert.match(guide.text, section);
+  }
+  assert.match(guide.text, /name="key"/);
+
+  const looked = await post({ passphrase: PASSPHRASE, key: open.token });
+  assert.equal(looked.status, 200);
+  assert.match(looked.headers.get('cache-control'), /no-store/);
+  assert.match(looked.text, /剩余额度/);
+  assert.match(looked.text, /\$20\.00/);
+  assert.match(looked.text, /claude-sonnet-5-5/);
+  assert.match(looked.text, new RegExp(`ANTHROPIC_AUTH_TOKEN=&#39;${open.token}&#39;`));
+  assert.match(looked.text, new RegExp(`\\$env:ANTHROPIC_AUTH_TOKEN=&#39;${open.token}&#39;`));
+
+  for (const key of [closed.token, app.member.token, 'sk-ant-api03-nope']) {
+    const refused = await post({ passphrase: PASSPHRASE, key });
+    assert.equal(refused.status, 401);
+    assert.match(refused.text, /Key 无效/);
+    assert.equal(refused.text.includes(key), false);
+  }
+  // A wrong passphrase is refused before the key is looked at.
+  const wrong = await post({ passphrase: 'guess', key: open.token });
+  assert.equal(wrong.status, 401);
+  assert.doesNotMatch(wrong.text, /剩余额度/);
+});

@@ -23,7 +23,9 @@ import {
 import { ADMIN_REMEMBER_TTL_MS, CredentialStore, MACHINE_ID_PATTERN } from './lib/store.js';
 import { accountUsableByDevice, isRestrictedAccount } from './lib/account-restriction.js';
 import { acquireHomeLock } from './lib/home-lock.js';
-import { handleClaudeProxy } from './lib/proxy.js';
+import { AUTH_FAILURE_LIMIT, authFailures, handleClaudeProxy, rateLimited, sourceIp } from './lib/proxy.js';
+import { deviceToken } from './lib/device-auth.js';
+import { GUEST_DEFAULT_MODELS, GUEST_INFO_PATHS, guestKeyInfo, guestModelList } from './lib/guest-info.js';
 import { CODEX_PROXY_PREFIX, handleCodexProxy } from './lib/codex-proxy.js';
 import { codexQuotaSignal } from './lib/codex-quota-signal.js';
 import { claudeQuotaSignal } from './lib/claude-quota-signal.js';
@@ -31,7 +33,7 @@ import { normalizeClaudeReserve, reserveRestricts } from './lib/claude-reserve.j
 import { applyFailoverEdit, quotaExhaustion, recheckExhaustedAccounts } from './lib/account-failover.js';
 import { isCodexApiKeyAccount, parseApiKeyModels } from './lib/codex-api-key.js';
 import { GUEST_PROVIDERS, parseUsdAmount } from './lib/guest-keys.js';
-import { createPublicGuestHandler, publicGuestSettings } from './lib/public-guest.js';
+import { createPublicGuestHandler, isPublicEntrance, publicGuestSettings } from './lib/public-guest.js';
 import { OPENAI_LONG_CONTEXT_ABOVE, summarizeApiSpend } from './lib/openai-api-pricing.js';
 import { BEDROCK_PROXY_PREFIX, handleBedrockProxy } from './lib/bedrock-proxy.js';
 import { GEMINI_PROXY_PREFIX, GeminiModelCache, handleGeminiProxy } from './lib/gemini-proxy.js';
@@ -629,6 +631,11 @@ export async function createCredentialConsole(options = {}) {
   const publicGuest = options.publicGuest === undefined
     ? publicGuestSettings()
     : (options.publicGuest || null);
+  // The subscription models a guest key's /key-info lists (lib/guest-info.js).
+  const guestInfoModels = options.guestInfoModels ?? {
+    claude: guestModelList(process.env.CREDENTIAL_CONSOLE_GUEST_CLAUDE_MODELS, GUEST_DEFAULT_MODELS.claude),
+    codex: guestModelList(process.env.CREDENTIAL_CONSOLE_GUEST_CODEX_MODELS, GUEST_DEFAULT_MODELS.codex),
+  };
   const cookieSecure = options.cookieSecure ?? COOKIE_SECURE;
   const adminAuth = options.adminAuth ?? ADMIN_AUTH;
   const bedrockEnabled = options.bedrockEnabled ?? BEDROCK_ENABLED;
@@ -1844,9 +1851,52 @@ export async function createCredentialConsole(options = {}) {
     return ticked;
   }
 
+  /** A guest key's own description, or null for a token that is not one. */
+  function describeGuestKey(token, { publicEntrance = false } = {}) {
+    const key = store.guestKeyByToken(token, { publicEntrance });
+    return key ? guestKeyInfo({ key, models: guestInfoModels, blockRules: store.modelBlockRules(), relay }) : null;
+  }
+
+  /** `<base>/key-info` on either data route: a guest key's allowance and models. */
+  function handleGuestInfo(req, res, provider) {
+    const error = (status, type, message, headers = {}) => sendJson(
+      res,
+      status,
+      provider === 'codex' ? { error: { type, message } } : { type: 'error', error: { type, message } },
+      { 'Cache-Control': 'no-store', ...headers },
+    );
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      error(405, 'invalid_request_error', 'method not allowed', { Allow: 'GET, HEAD' });
+      return;
+    }
+    const token = deviceToken(req);
+    const publicEntrance = isPublicEntrance(req);
+    const info = token ? describeGuestKey(token, { publicEntrance }) : null;
+    if (info) {
+      sendJson(res, 200, info, { 'Cache-Control': 'no-store' });
+      return;
+    }
+    if (token && !publicEntrance && store.deviceByToken(token)) {
+      error(404, 'not_found_error', 'this token is not a guest key; key-info describes guest keys only. 这个令牌不是访客 Key。');
+      return;
+    }
+    const ip = sourceIp(req);
+    if (rateLimited(authFailures, ip, AUTH_FAILURE_LIMIT)) {
+      error(429, 'rate_limit_error', 'too many authentication failures', { 'Retry-After': '60' });
+      return;
+    }
+    log('guest_info_auth_failed', { ip, public_entrance: publicEntrance });
+    error(401, 'authentication_error', 'unknown or revoked guest key. 访客 Key 无效或已吊销。', { 'x-should-retry': 'false' });
+  }
+
   async function handler(req, res) {
     const url = new URL(req.url, publicBaseUrl);
     const path = url.pathname;
+
+    if (Object.hasOwn(GUEST_INFO_PATHS, path)) {
+      handleGuestInfo(req, res, GUEST_INFO_PATHS[path]);
+      return;
+    }
 
     if (path.startsWith(MACHINE_CONTROL_PREFIX)) {
       await handleMachineControl(req, res, { store, requestMetrics, usageMonitor, log });
@@ -2433,9 +2483,11 @@ export async function createCredentialConsole(options = {}) {
     const guestRevokeParams = routeMatch(path, '/guests/:id/revoke');
     const guestPublicParams = routeMatch(path, '/guests/:id/public');
     const guestRelayParams = routeMatch(path, '/guests/:id/relay-models');
+    const guestTokenParams = routeMatch(path, '/guests/:id/token');
+    const guestRotateParams = routeMatch(path, '/guests/:id/rotate');
     if (req.method === 'POST'
       && (path === '/guests' || path === '/guests/pool' || guestTopUpParams || guestRevokeParams || guestPublicParams
-        || guestRelayParams)) {
+        || guestRelayParams || guestTokenParams || guestRotateParams)) {
       const session = requireSession(req, res);
       if (!session) return;
       const form = await readForm(req).catch(() => ({}));
@@ -2469,6 +2521,23 @@ export async function createCredentialConsole(options = {}) {
           const key = await store.setGuestKeyRelayModels(guestRelayParams.id, { models, actor });
           log('guest_key_relay_models_updated', { guest_key_id: key.id, relay_models: key.relay_models, actor });
           redirect(res, '/guests#guest-keys');
+        } else if (guestTokenParams || guestRotateParams) {
+          // Shown again, or replaced. Either way the page is rendered here and
+          // never cached: the secret exists only in this response.
+          const { key, token } = guestRotateParams
+            ? await store.rotateGuestKeyToken(guestRotateParams.id, { actor })
+            : await store.revealGuestKeyToken(guestTokenParams.id, { actor });
+          if (!token) throw new Error('this key was issued before keys were kept; use "New key" on it to get one that can be shown');
+          log(guestRotateParams ? 'guest_key_token_rotated' : 'guest_key_token_viewed', { guest_key_id: key.id, actor });
+          sendHtml(res, 200, guestKeyCreatedView({
+            key,
+            token,
+            claudeGatewayUrl,
+            codexGatewayUrl,
+            publicGuest,
+            mode: guestRotateParams ? 'rotated' : 'viewed',
+            openMode,
+          }), { 'Cache-Control': 'no-store' });
         } else if (guestPublicParams) {
           const enabled = form.enabled === '1';
           const key = await store.setGuestKeyPublicAccess(guestPublicParams.id, { enabled, actor });
@@ -4449,7 +4518,12 @@ export async function createCredentialConsole(options = {}) {
   // The public listener's handler. Its checks come first; what passes them is
   // handled exactly as the same request on the tailnet would be.
   const publicGuestHandler = publicGuest
-    ? createPublicGuestHandler({ settings: publicGuest, dispatch: handler, log })
+    ? createPublicGuestHandler({
+      settings: publicGuest,
+      dispatch: handler,
+      describeKey: (token) => describeGuestKey(token, { publicEntrance: true }),
+      log,
+    })
     : null;
   const safePublicHandler = publicGuestHandler
     ? async (req, res) => {

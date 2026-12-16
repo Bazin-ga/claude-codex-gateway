@@ -272,6 +272,16 @@ export function createRelay({
     const chain = relayChainFor(chains, model);
     return Boolean(chain && models.some((name) => relayChainFor(chains, name) === chain));
   };
+  /**
+   * The most a guest is charged per million tokens for `model`: the dearest
+   * priced source of its chain (what chargeGuest falls back to when the
+   * serving source has no price of its own).
+   */
+  const guestPrice = (model) => {
+    const chain = relayChainFor(store.relayChains(), model);
+    const platformRow = (name) => catalog?.row?.(name) ?? null;
+    return guestRelayPrice({ chain, platformRow, model });
+  };
   /** A guest's answered third-party turn, charged to its key. Never throws. */
   const chargeGuest = (device, { alias, model, usage }) => {
     try {
@@ -870,5 +880,5 @@ export function createRelay({
     await forward(req, res, { device, kind, path });
   }
 
-  return { active, allows, allowedModels, intercept, handle, settings, sourceStates };
+  return { active, allows, allowedModels, guestPrice, intercept, handle, settings, sourceStates };
 }

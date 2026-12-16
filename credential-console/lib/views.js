@@ -7379,7 +7379,7 @@ export function guestsView({
     return `<label><span>${GUEST_PROVIDER_LABELS[provider]} <span data-i18n="guest-create-account">account</span></span>
       <select name="${provider}_account_id"${options.length ? '' : ' disabled'}>
         <option value="" data-i18n="guest-create-no-provider">Not available on this key</option>
-        ${options.map((account, index) => `<option value="${escapeHtml(account.id)}"${index === 0 ? ' selected' : ''}>${escapeHtml(account.alias)}</option>`).join('')}
+        ${options.map((account) => `<option value="${escapeHtml(account.id)}">${escapeHtml(account.alias)}</option>`).join('')}
       </select>
     </label>`;
   };
@@ -7426,6 +7426,17 @@ export function guestsView({
       .sort()
       .at(-1) ?? null;
     const confirm = `Revoke guest key ${key.name}? It stops working at once and cannot be restored.`;
+    const rotateConfirm = `Give ${key.name} a new key? The current key stops working at once; the allowance, spend and models stay.\n给 ${key.name} 换一个新 Key？当前的 Key 会立即失效，额度、花费和模型保持不变。`;
+    const tokenActions = `<div class="guest-token-actions">
+        ${key.token_viewable ? `<form method="post" action="/guests/${encodeURIComponent(key.id)}/token" class="inline">
+          <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+          <button type="submit" class="guest-small" data-i18n="guest-token-view">View key</button>
+        </form>` : ''}
+        <form method="post" action="/guests/${encodeURIComponent(key.id)}/rotate" class="inline" data-confirm="${escapeHtml(rotateConfirm)}">
+          <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+          <button type="submit" class="secondary guest-small" data-i18n="guest-token-rotate">New key</button>
+        </form>
+      </div>${key.token_viewable ? '' : '<div class="muted tiny" data-i18n="guest-token-legacy">Issued before keys were kept: it cannot be shown again. “New key” replaces it with one that can.</div>'}`;
     return `<tr${revoked ? ' class="guest-revoked"' : ''}>
       <td><strong>${escapeHtml(key.name)}</strong>${key.note ? `<div class="muted tiny">${escapeHtml(key.note)}</div>` : ''}<div class="muted tiny">${timeHtml(key.created_at)}${key.created_by ? ` · ${escapeHtml(key.created_by)}` : ''}</div></td>
       <td>${routes || (relayList.length ? '' : '—')}${relayRow}${relayEdit}</td>
@@ -7434,7 +7445,7 @@ export function guestsView({
       <td><strong>${escapeHtml(formatMicroUsd(Math.max(0, remaining)))}</strong></td>
       <td>${Number(key.requests).toLocaleString('en-US')}<div class="muted tiny">${timeHtml(key.last_charged_at ?? lastSeen)}</div></td>
       <td>${status}${publicPill}</td>
-      <td>${revoked ? `<span class="muted tiny">${timeHtml(key.revoked_at)}${key.revoked_by ? ` · ${escapeHtml(key.revoked_by)}` : ''}</span>` : `<div class="guest-actions"><form method="post" action="/guests/${encodeURIComponent(key.id)}/top-up" class="inline guest-topup">
+      <td>${revoked ? `<span class="muted tiny">${timeHtml(key.revoked_at)}${key.revoked_by ? ` · ${escapeHtml(key.revoked_by)}` : ''}</span>` : `<div class="guest-actions">${tokenActions}<form method="post" action="/guests/${encodeURIComponent(key.id)}/top-up" class="inline guest-topup">
         <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
         <input name="amount" required inputmode="decimal" pattern="\\$?[0-9]{1,7}(\\.[0-9]{1,6})?" maxlength="16" autocomplete="off" aria-label="Top-up amount in US dollars" data-placeholder-en="USD" data-placeholder-zh="美元" placeholder="USD">
         <button type="submit" class="secondary guest-small" data-i18n="guest-top-up">Top up</button>
@@ -7474,6 +7485,8 @@ export function guestsView({
       .guest-small{width:auto;min-height:0;padding:6px 14px;font-size:12px;flex:0 0 auto}
       .guest-actions{display:grid;gap:6px;justify-items:start}
       .guest-actions form{margin:0}
+      .guest-token-actions{display:flex;flex-wrap:wrap;gap:6px}
+      @media (max-width:800px){[data-guests-page] .table-wrap .guest-actions .guest-token-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr))}}
       .guest-topup{display:flex;gap:6px;align-items:center}
       .guest-topup input{width:96px;flex:0 0 auto;min-height:0;margin:0;padding:6px 10px}
       @media (max-width:800px){
@@ -7556,7 +7569,7 @@ export function guestsView({
       <article class="card stack" id="guest-create">
         <div>
           <h2 data-i18n="guest-create-heading">Issue a guest key</h2>
-          <p class="muted tiny" data-i18n="guest-create-intro">The key is shown once, on the next page, with the two settings the guest needs. The allowance is a one-off total; it does not renew.</p>
+          <p class="muted tiny" data-i18n="guest-create-intro">The next page shows the key with the settings the guest needs; “View key” under Issued keys shows it again. The allowance is a one-off total; it does not renew.</p>
         </div>
         ${pool.length ? `<form method="post" action="/guests" class="guest-create">
           <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
@@ -7603,13 +7616,18 @@ export function guestsView({
   `, { openMode, activeTab: 'guests' });
 }
 
-/** The one page that ever shows a guest key's secret, with how to use it. */
+/**
+ * The page that shows a guest key's secret, with how to use it: right after it
+ * is issued (`created`), when an administrator looks again (`viewed`), and
+ * after it is replaced (`rotated`).
+ */
 export function guestKeyCreatedView({
   key,
   token,
   claudeGatewayUrl = null,
   codexGatewayUrl = null,
   publicGuest = null,
+  mode = 'created',
   openMode = false,
 }) {
   // A key with third-party models reaches both routes even without an
@@ -7642,14 +7660,27 @@ export function guestKeyCreatedView({
     : '';
   const block = (id, text) => `<pre id="${id}">${escapeHtml(text)}</pre>
       <div class="setup-actions"><button type="button" class="secondary" data-copy-target="${id}" data-i18n="guest-copy">Copy</button></div>`;
-  return layout('Guest key issued', `
+  const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const infoBase = claudeGatewayUrl ?? codexGatewayUrl ?? null;
+  const tailnetInfo = infoBase
+    ? `curl -s -H ${shellQuote(`Authorization: Bearer ${token}`)} ${shellQuote(`${infoBase}/key-info`)}`
+    : null;
+  const publicInfo = key.public_access && publicGuest
+    ? `curl -s -H ${shellQuote(`Authorization: Bearer ${token}`)} \\\n  -H ${shellQuote(`${PUBLIC_GUEST_PASSPHRASE_HEADER_DISPLAY}: ${publicGuest.passphrase}`)} \\\n  ${shellQuote(`${publicGuest.url}/claude/key-info`)}`
+    : null;
+  const notice = {
+    created: ['guest-created-notice', 'Guest key issued'],
+    viewed: ['guest-viewed-notice', 'Guest key'],
+    rotated: ['guest-rotated-notice', 'New key issued; the previous one has stopped working'],
+  }[mode] ?? ['guest-created-notice', 'Guest key issued'];
+  return layout(mode === 'created' ? 'Guest key issued' : 'Guest key', `
     <section class="card stack">
       <style>.guest-created-section{margin:18px 0 0;padding-top:18px;border-top:1px solid var(--line)}</style>
-      <div class="notice success"><span data-i18n="guest-created-notice">Guest key issued</span>: <strong>${escapeHtml(key.name)}</strong> · ${escapeHtml(formatMicroUsd(key.budget_micro_usd))}</div>
-      <h1 data-i18n="guest-created-heading">Copy this key now</h1>
+      <div class="notice success"><span data-i18n="${notice[0]}">${notice[1]}</span>: <strong>${escapeHtml(key.name)}</strong> · ${escapeHtml(formatMicroUsd(key.budget_micro_usd))}${mode === 'created' ? '' : ` · <span data-i18n="guest-col-remaining">Remaining</span> ${escapeHtml(formatMicroUsd(Math.max(0, key.budget_micro_usd - key.spent_micro_usd)))}`}</div>
+      <h1 data-i18n="guest-created-heading">Copy this key</h1>
       <p class="muted" data-i18n="${publicSetup ? 'guest-created-intro-public' : 'guest-created-intro'}">${publicSetup
-    ? 'It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The first settings work inside the tailnet; those under “From the public internet” work from anywhere.'
-    : 'It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The gateway address is only reachable from inside the tailnet.'}</p>
+    ? 'Send it to the guest over a private channel. The first settings work inside the tailnet; those under “From the public internet” work from anywhere.'
+    : 'Send it to the guest over a private channel. The gateway address is only reachable from inside the tailnet.'}</p>
       ${block('guest-key-token', token)}
       ${relayNote}
       ${publicSetup && (claude || codexConfig) ? '<h2 class="guest-created-section" data-i18n="guest-created-tailnet-heading">Inside the tailnet</h2>' : ''}
@@ -7670,7 +7701,12 @@ export function guestKeyCreatedView({
       ${block('guest-key-public-codex-config', publicSetup.codexConfig)}
       <p class="muted tiny" data-i18n="guest-created-codex-env">Then start Codex with the key in the environment:</p>
       ${block('guest-key-public-codex-env', publicSetup.codexEnv)}` : ''}` : ''}
-      <div class="notice" data-i18n="guest-created-closing">Closing or refreshing this page permanently hides the key. If it is lost, revoke it and issue another.</div>
+      <h2 class="guest-created-section" data-i18n="guest-created-info-heading">Remaining allowance and models</h2>
+      <p class="muted tiny" data-i18n="guest-created-info-hint">The guest can ask the gateway what is left on the key and which models it can use (with list prices):</p>
+      ${tailnetInfo ? `${publicInfo ? '<p class="muted tiny" data-i18n="guest-created-tailnet-heading">Inside the tailnet</p>' : ''}${block('guest-key-info', tailnetInfo)}` : ''}
+      ${publicInfo ? `<p class="muted tiny" data-i18n="guest-created-public-heading">From the public internet</p>${block('guest-key-public-info', publicInfo)}
+      <p class="muted tiny"><span data-i18n="guest-created-public-page">The public page explains all of this, and shows the same answer after the passphrase and key are entered:</span> <a href="${escapeHtml(publicGuest.url)}/" target="_blank" rel="noopener noreferrer">${escapeHtml(publicGuest.url)}/</a></p>` : ''}
+      <div class="notice" data-i18n="guest-created-closing">You can show this key again later with “View key” under Issued keys. If it leaks, use “New key” there to replace it.</div>
       <a class="button secondary" href="/guests" data-i18n="guest-created-back">Back to guest keys</a>
     </section>
   `, { openMode, activeTab: 'guests' });
