@@ -759,9 +759,39 @@ nor refused.
 A guest key is a device like any other past that point: the console-wide model block rules, a
 Claude account's owner reserve, the Codex credit guard and quota failover all apply, and failover
 follows the home account's own backup chain — list only pool accounts there if guests must never
-land on a team account. Two things differ. A guest token is accepted by the two subscription
-gateways only; the third-party relay, Bedrock and the machine-control API answer `401`. And a
-guest turn is never rerouted to a third-party platform.
+land on a team account. One thing differs: a guest token is accepted by the two subscription
+gateways only; the direct `/relay/v1` route, Bedrock and the machine-control API answer `401`.
+
+### Third-party models on a guest key
+
+A key may also be given third-party models (the relay's chains, their other names and the
+platform's allowed models), ticked in a dropdown when it is issued and editable on the key's row
+later. A turn on `/claude` or `/codex-api` naming one of them — or another name of the same
+chain — goes to the relay exactly as a member's would, after the same allowance check; a
+third-party model not on the key is not relayed. A key may have third-party models and no
+account at all: on a provider it has no account for it answers only to its models, and every
+other request there is refused with `403 permission_error` listing them. Its Claude Code and
+Codex settings then make the first model the default (`ANTHROPIC_MODEL` and the default
+Opus/Sonnet/Haiku/subagent models; `model =` in `config.toml`).
+
+A third-party turn is charged, into its own `relay` column, at the price of the source that
+served it; a source priced at zero (an in-house server) or unpriced is charged at the dearest
+priced source of the same chain, then the platform's list price for the model, then
+`GUEST_RELAY_FALLBACK_PRICE` in `lib/guest-keys.js` (logged as `guest_key_charge_approximate`).
+
+### The public entrance
+
+With `CREDENTIAL_CONSOLE_PUBLIC_GUEST_PORT`, `CREDENTIAL_CONSOLE_PUBLIC_GUEST_URL` (an `https://`
+origin) and `CREDENTIAL_CONSOLE_PUBLIC_GUEST_PASSPHRASE` all set, the console opens a second
+listener on `127.0.0.1:<port>` for a TLS reverse proxy on a public address to forward to
+(`lib/public-guest.js`). Only `/claude/…` and `/codex-api/…` pass, plus a page at `/` that asks for
+the passphrase and then shows the settings template; every other path is `404`. Each request must
+carry the passphrase in `X-Tokenshare-Passphrase` (removed before the request goes on), and its
+token must be a guest key marked for public use — when issued, or later with the key's
+**Allow public use** button. A member's device token is refused there even with the passphrase.
+Thirty wrong passphrases from one address in ten minutes turn it away for the rest of the window;
+the address is the last `X-Forwarded-For` entry, which the reverse proxy must set. Tailscale
+identity headers are dropped on the way in. Public keys keep working on the tailnet.
 
 Limits of this version:
 
@@ -775,7 +805,7 @@ Limits of this version:
   (`guest_key_charge_approximate`); the OpenAI table lists the GPT-6 models only.
 - Spend is counted in memory at once and written to `state.json` within a second; a clean shutdown
   writes it first. A crash can lose up to that second of spend.
-- A key has no model list of its own.
+- A key has no list of its own for Claude or Codex models; only third-party models are per key.
 - Guest conversations are captured and shown under Conversations like anyone else's.
 - The allowance binds the key, not the person. Anyone who can open the console in a browser can
   issue themselves an ordinary, unbudgeted device from the self-service page, so a guest who can

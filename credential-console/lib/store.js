@@ -57,10 +57,14 @@ import {
   GUEST_KEY_MAX_NOTE,
   GUEST_KEY_MAX_TOPUPS,
   GUEST_KEY_NAME_PATTERN,
+  GUEST_CHARGE_BUCKETS,
   GUEST_PROVIDERS,
   guestMachineId,
+  guestRelayModelList,
+  guestRelayOnlyDevice,
   isGuestDevice,
   isGuestPoolAccount,
+  normalizeGuestRelayModels,
 } from './guest-keys.js';
 
 const STATE_VERSION = 1;
@@ -3191,7 +3195,8 @@ export class CredentialStore {
       note: key.note ?? '',
       budget_micro_usd: key.budget_micro_usd,
       spent_micro_usd: key.spent_micro_usd,
-      spent_by_provider: { claude: 0, codex: 0, ...key.spent_by_provider },
+      spent_by_provider: { claude: 0, codex: 0, relay: 0, ...key.spent_by_provider },
+      relay_models: guestRelayModelList(key),
       requests: key.requests ?? 0,
       created_at: key.created_at,
       created_by: key.created_by ?? null,
@@ -3199,6 +3204,7 @@ export class CredentialStore {
       topups: (key.topups ?? []).map((entry) => ({ ...entry })),
       revoked_at: key.revoked_at ?? null,
       revoked_by: key.revoked_by ?? null,
+      public_access: key.public_access === true,
       devices,
     };
   }
@@ -3260,7 +3266,15 @@ export class CredentialStore {
    * starts on; a provider left out is one the key cannot use. The token is
    * returned once and only its digest is kept.
    */
-  async createGuestKey({ name, budgetMicroUsd, accountIds = {}, note = '', actor = null }) {
+  async createGuestKey({
+    name,
+    budgetMicroUsd,
+    accountIds = {},
+    relayModels = [],
+    note = '',
+    publicAccess = false,
+    actor = null,
+  }) {
     return this.serialized(async () => {
       const keyName = String(name ?? '').trim();
       if (!GUEST_KEY_NAME_PATTERN.test(keyName)) {
@@ -3301,7 +3315,10 @@ export class CredentialStore {
         deviceIds[provider] = device.id;
         accountAudit[provider] = account.id;
       }
-      if (devices.length === 0) throw new Error('choose at least one account for the guest key');
+      const relayModelNames = normalizeGuestRelayModels(relayModels);
+      if (devices.length === 0 && relayModelNames.length === 0) {
+        throw new Error('choose at least one account or third-party model for the guest key');
+      }
 
       const token = `sk-ant-api03-${randomToken(32)}`;
       const key = {
@@ -3312,7 +3329,8 @@ export class CredentialStore {
         devices: deviceIds,
         budget_micro_usd: budgetMicroUsd,
         spent_micro_usd: 0,
-        spent_by_provider: { claude: 0, codex: 0 },
+        spent_by_provider: { claude: 0, codex: 0, relay: 0 },
+        relay_models: relayModelNames,
         requests: 0,
         created_at: nowIso(),
         created_by: auditActor(actor),
@@ -3320,6 +3338,7 @@ export class CredentialStore {
         topups: [],
         revoked_at: null,
         revoked_by: null,
+        public_access: publicAccess === true,
       };
       const hadKeys = Array.isArray(this.state.guest_keys);
       const deviceCount = this.state.devices.length;
@@ -3333,6 +3352,8 @@ export class CredentialStore {
         budget_micro_usd: budgetMicroUsd,
         account_ids: accountAudit,
         device_ids: { ...deviceIds },
+        relay_models: relayModelNames,
+        public_access: publicAccess === true,
         actor: auditActor(actor),
       });
       try {
@@ -3345,6 +3366,75 @@ export class CredentialStore {
         throw error;
       }
       return { key: this.#publicGuestKey(key), token };
+    });
+  }
+
+  /** Replace the third-party models a guest key may use. */
+  async setGuestKeyRelayModels(id, { models = [], actor = null }) {
+    return this.serialized(async () => {
+      const key = this.#guestKey(id);
+      if (!key) throw new Error('guest key not found');
+      if (key.revoked_at) throw new Error('this guest key is revoked');
+      const next = normalizeGuestRelayModels(models);
+      const hasAccount = GUEST_PROVIDERS.some((provider) => typeof key.devices?.[provider] === 'string');
+      if (!hasAccount && next.length === 0) {
+        throw new Error('a key without accounts needs at least one third-party model; revoke it instead');
+      }
+      const before = key.relay_models;
+      key.relay_models = next;
+      const auditLength = this.state.audit.length;
+      this.audit('guest_key_relay_models_updated', {
+        guest_key_id: key.id,
+        relay_models: next,
+        actor: auditActor(actor),
+      });
+      try {
+        await this.persist();
+      } catch (error) {
+        if (before === undefined) delete key.relay_models;
+        else key.relay_models = before;
+        this.state.audit.length = auditLength;
+        throw error;
+      }
+      return this.#publicGuestKey(key);
+    });
+  }
+
+  /** The third-party models a guest device may use; empty for anything else. */
+  guestRelayModels(device) {
+    if (!isGuestDevice(device)) return [];
+    const key = this.#guestKey(device.guest_key_id);
+    return key && !key.revoked_at ? guestRelayModelList(key) : [];
+  }
+
+  /**
+   * Let a guest key be used through the public entrance, or stop it. The key
+   * keeps working on the tailnet either way.
+   */
+  async setGuestKeyPublicAccess(id, { enabled, actor = null }) {
+    return this.serialized(async () => {
+      const key = this.#guestKey(id);
+      if (!key) throw new Error('guest key not found');
+      if (key.revoked_at) throw new Error('this guest key is revoked');
+      const next = enabled === true;
+      if ((key.public_access === true) === next) return this.#publicGuestKey(key);
+      const before = key.public_access;
+      key.public_access = next;
+      const auditLength = this.state.audit.length;
+      this.audit('guest_key_public_access_updated', {
+        guest_key_id: key.id,
+        enabled: next,
+        actor: auditActor(actor),
+      });
+      try {
+        await this.persist();
+      } catch (error) {
+        if (before === undefined) delete key.public_access;
+        else key.public_access = before;
+        this.state.audit.length = auditLength;
+        throw error;
+      }
+      return this.#publicGuestKey(key);
     });
   }
 
@@ -3460,10 +3550,10 @@ export class CredentialStore {
    */
   chargeGuestKey(id, { provider, microUsd }) {
     const key = this.#guestKey(id);
-    if (!key || !GUEST_PROVIDERS.includes(provider)) return null;
+    if (!key || !GUEST_CHARGE_BUCKETS.includes(provider)) return null;
     const amount = Number.isSafeInteger(microUsd) && microUsd > 0 ? microUsd : 0;
     key.spent_micro_usd = (key.spent_micro_usd ?? 0) + amount;
-    key.spent_by_provider = { claude: 0, codex: 0, ...key.spent_by_provider };
+    key.spent_by_provider = { claude: 0, codex: 0, relay: 0, ...key.spent_by_provider };
     key.spent_by_provider[provider] += amount;
     key.requests = (key.requests ?? 0) + 1;
     key.last_charged_at = nowIso();
@@ -3655,16 +3745,26 @@ export class CredentialStore {
    * the Codex route ask that way, which is what keeps a guest key off every
    * other route.
    */
-  deviceByToken(token, provider = null) {
-    const device = this.state.devices.find(
-      (entry) => !entry.revoked_at && secretMatches(token, entry.token_sha256),
-    );
+  deviceByToken(token, provider = null, { publicEntrance = false } = {}) {
+    // Through the public entrance only a guest key opened to public use
+    // answers: a member's device token is refused there whatever it is.
+    const device = publicEntrance
+      ? null
+      : this.state.devices.find(
+        (entry) => !entry.revoked_at && secretMatches(token, entry.token_sha256),
+      );
     if (device || !GUEST_PROVIDERS.includes(provider)) return device ?? null;
     const key = this.#guestKeys().find(
       (entry) => !entry.revoked_at && secretMatches(token, entry.token_sha256),
     );
+    if (publicEntrance && key?.public_access !== true) return null;
     const deviceId = key?.devices?.[provider];
-    if (typeof deviceId !== 'string') return null;
+    if (typeof deviceId !== 'string') {
+      // A key with third-party models but no account on this provider still
+      // answers here, as a device that can reach those models and nothing
+      // else (see guestRelayOnlyDevice).
+      return key && guestRelayModelList(key).length ? guestRelayOnlyDevice(key, provider) : null;
+    }
     return this.state.devices.find(
       (entry) => entry.id === deviceId && !entry.revoked_at && entry.guest_key_id === key.id,
     ) ?? null;

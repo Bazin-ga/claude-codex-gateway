@@ -1,3 +1,4 @@
+import { isPublicEntrance } from './public-guest.js';
 import { ACCOUNT_RESTRICTED_MESSAGE } from './account-restriction.js';
 import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
@@ -46,7 +47,13 @@ import {
 } from './account-failover.js';
 import { createCodexResponseContentAssembler } from './codex-response-content.js';
 import { codexTurnMetadata, extractCodexPromptCandidate } from './codex-prompt-capture.js';
-import { chargeGuestRequest, guestBudgetMessage, isGuestDevice } from './guest-keys.js';
+import {
+  chargeGuestRequest,
+  guestBudgetMessage,
+  guestRelayOnlyMessage,
+  isGuestDevice,
+  isGuestRelayOnlyDevice,
+} from './guest-keys.js';
 import {
   AUTH_FAILURE_LIMIT,
   CONVERSATION_PREFIX_BYTES,
@@ -224,7 +231,8 @@ export async function handleCodexProxy(req, res, {
   const upstreamPath = requestUrl.pathname.slice(CODEX_PROXY_PREFIX.length);
 
   const token = deviceToken(req);
-  const device = token ? store.deviceByToken(token, 'codex') : null;
+  const publicEntrance = isPublicEntrance(req);
+  const device = token ? store.deviceByToken(token, 'codex', { publicEntrance }) : null;
   if (!device) {
     const ip = sourceIp(req);
     if (rateLimited(authFailures, ip, AUTH_FAILURE_LIMIT)) {
@@ -236,6 +244,23 @@ export async function handleCodexProxy(req, res, {
     }
     log('codex_proxy_auth_failed', { ip });
     sendJson(res, 401, errorBody('authentication_error', 'unauthorized'));
+    return;
+  }
+
+
+  // A guest key with third-party models and no Codex account answers here as
+  // a device that reaches those models and nothing else.
+  if (isGuestRelayOnlyDevice(device)) {
+    if (relay && req.method === 'POST' && upstreamPath === '/responses') {
+      const relayed = await relay.intercept(req, res, { device, kind: 'responses', path: upstreamPath });
+      if (relayed.handled) return;
+    }
+    log('codex_proxy_guest_relay_only_refused', { device_id: device.id, guest_key_id: device.guest_key_id, path: upstreamPath });
+    refuseAfterDraining(req, res, () => sendJson(
+      res,
+      403,
+      errorBody('permission_error', guestRelayOnlyMessage(store.guestRelayModels?.(device) ?? [])),
+    ), { limitBytes: MAX_REQUEST_BYTES });
     return;
   }
 
@@ -321,10 +346,10 @@ export async function handleCodexProxy(req, res, {
   // A turn naming an allowed third-party model goes to that platform instead
   // of to this account; any other turn carries on, with the bytes read to find
   // out put back in front of the body by the gate code below.
-  // A guest key is an allowance on the subscription accounts only: its turns
-  // are never handed to a third-party platform, and once the allowance is
-  // spent inference is refused here, before the body is read or anything is
-  // sent. 403 with a message, since the CLI replaces a 429's with its own.
+  // A guest key's turn goes to a third-party platform only for a model its
+  // key names (the relay judges that, and charges the key). Once the
+  // allowance is spent inference is refused here, before the body is read or
+  // anything is sent. 403 with a message, since the CLI replaces a 429's with its own.
   const guestDevice = isGuestDevice(device);
   if (guestDevice && inferenceRequest) {
     const budget = typeof store.guestKeyBudget === 'function' ? store.guestKeyBudget(device) : null;
@@ -349,7 +374,7 @@ export async function handleCodexProxy(req, res, {
   }
 
   let relayPrefix = null;
-  if (relay && inferenceRequest && !guestDevice) {
+  if (relay && inferenceRequest) {
     const relayed = await relay.intercept(req, res, { device, kind: 'responses', path: upstreamPath });
     if (relayed.handled) return;
     relayPrefix = relayed.prefix;

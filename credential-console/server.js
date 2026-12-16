@@ -31,6 +31,7 @@ import { normalizeClaudeReserve, reserveRestricts } from './lib/claude-reserve.j
 import { applyFailoverEdit, quotaExhaustion, recheckExhaustedAccounts } from './lib/account-failover.js';
 import { isCodexApiKeyAccount, parseApiKeyModels } from './lib/codex-api-key.js';
 import { GUEST_PROVIDERS, parseUsdAmount } from './lib/guest-keys.js';
+import { createPublicGuestHandler, publicGuestSettings } from './lib/public-guest.js';
 import { OPENAI_LONG_CONTEXT_ABOVE, summarizeApiSpend } from './lib/openai-api-pricing.js';
 import { BEDROCK_PROXY_PREFIX, handleBedrockProxy } from './lib/bedrock-proxy.js';
 import { GEMINI_PROXY_PREFIX, GeminiModelCache, handleGeminiProxy } from './lib/gemini-proxy.js';
@@ -623,6 +624,11 @@ export async function createCredentialConsole(options = {}) {
   const codexGatewayUrl = options.codexGatewayUrl
     ?? CODEX_GATEWAY_URL
     ?? `${publicBaseUrl.replace(/\/$/, '')}${CODEX_PROXY_PREFIX}`;
+  // The public guest entrance (lib/public-guest.js), or null when it is off.
+  // `options.publicGuest === false` turns it off whatever the environment says.
+  const publicGuest = options.publicGuest === undefined
+    ? publicGuestSettings()
+    : (options.publicGuest || null);
   const cookieSecure = options.cookieSecure ?? COOKIE_SECURE;
   const adminAuth = options.adminAuth ?? ADMIN_AUTH;
   const bedrockEnabled = options.bedrockEnabled ?? BEDROCK_ENABLED;
@@ -1816,6 +1822,28 @@ export async function createCredentialConsole(options = {}) {
     }
   }
 
+  /** The third-party models a guest key may be given: those enabled now. */
+  function guestRelayChoices() {
+    return relay?.active?.() ? relay.allowedModels() : [];
+  }
+
+  /**
+   * The models ticked on a guest key form (`relay_model__<n>` boxes), each one
+   * enabled now or already on the key.
+   */
+  function tickedGuestRelayModels(form, kept = []) {
+    const enabled = guestRelayChoices();
+    const ticked = Object.entries(form)
+      .filter(([name]) => /^relay_model__\d{1,3}$/.test(name))
+      .map(([, value]) => String(value));
+    for (const model of ticked) {
+      if (!enabled.includes(model) && !kept.includes(model)) {
+        throw new Error(`${model} is not an enabled third-party model`);
+      }
+    }
+    return ticked;
+  }
+
   async function handler(req, res) {
     const url = new URL(req.url, publicBaseUrl);
     const path = url.pathname;
@@ -2395,14 +2423,19 @@ export async function createCredentialConsole(options = {}) {
         keys: store.publicGuestKeys(),
         csrf: session.csrf,
         error: url.searchParams.get('error'),
+        publicGuest,
+        relayModels: guestRelayChoices(),
         openMode,
       }));
       return;
     }
     const guestTopUpParams = routeMatch(path, '/guests/:id/top-up');
     const guestRevokeParams = routeMatch(path, '/guests/:id/revoke');
+    const guestPublicParams = routeMatch(path, '/guests/:id/public');
+    const guestRelayParams = routeMatch(path, '/guests/:id/relay-models');
     if (req.method === 'POST'
-      && (path === '/guests' || path === '/guests/pool' || guestTopUpParams || guestRevokeParams)) {
+      && (path === '/guests' || path === '/guests/pool' || guestTopUpParams || guestRevokeParams || guestPublicParams
+        || guestRelayParams)) {
       const session = requireSession(req, res);
       if (!session) return;
       const form = await readForm(req).catch(() => ({}));
@@ -2428,6 +2461,19 @@ export async function createCredentialConsole(options = {}) {
           const key = await store.revokeGuestKey(guestRevokeParams.id, { actor });
           log('guest_key_revoked', { guest_key_id: key.id, actor });
           redirect(res, '/guests#guest-keys');
+        } else if (guestRelayParams) {
+          const current = store.publicGuestKeys().find((entry) => entry.id === guestRelayParams.id);
+          // A model no longer enabled may stay on a key that has it, so that
+          // saving the form does not silently drop it; it cannot be added.
+          const models = tickedGuestRelayModels(form, current?.relay_models ?? []);
+          const key = await store.setGuestKeyRelayModels(guestRelayParams.id, { models, actor });
+          log('guest_key_relay_models_updated', { guest_key_id: key.id, relay_models: key.relay_models, actor });
+          redirect(res, '/guests#guest-keys');
+        } else if (guestPublicParams) {
+          const enabled = form.enabled === '1';
+          const key = await store.setGuestKeyPublicAccess(guestPublicParams.id, { enabled, actor });
+          log('guest_key_public_access_updated', { guest_key_id: key.id, enabled, actor });
+          redirect(res, '/guests#guest-keys');
         } else {
           const accountIds = {};
           for (const provider of GUEST_PROVIDERS) {
@@ -2438,13 +2484,17 @@ export async function createCredentialConsole(options = {}) {
             name: String(form.name ?? '').trim(),
             budgetMicroUsd: parseUsdAmount(form.budget),
             accountIds,
+            relayModels: tickedGuestRelayModels(form),
             note: String(form.note ?? '').trim(),
+            publicAccess: form.public_access === '1',
             actor,
           });
           log('guest_key_created', {
             guest_key_id: key.id,
             budget_micro_usd: key.budget_micro_usd,
             providers: Object.keys(key.devices),
+            relay_models: key.relay_models,
+            public_access: key.public_access,
             actor,
           });
           // Rendered here rather than after a redirect: the secret exists only
@@ -2454,6 +2504,7 @@ export async function createCredentialConsole(options = {}) {
             token,
             claudeGatewayUrl,
             codexGatewayUrl,
+            publicGuest,
             openMode,
           }), { 'Cache-Control': 'no-store' });
         }
@@ -4395,6 +4446,23 @@ export async function createCredentialConsole(options = {}) {
     }
   }
 
+  // The public listener's handler. Its checks come first; what passes them is
+  // handled exactly as the same request on the tailnet would be.
+  const publicGuestHandler = publicGuest
+    ? createPublicGuestHandler({ settings: publicGuest, dispatch: handler, log })
+    : null;
+  const safePublicHandler = publicGuestHandler
+    ? async (req, res) => {
+      try {
+        await publicGuestHandler(req, res);
+      } catch (error) {
+        log('public_guest_handler_failed', { code: error?.code ?? error?.name ?? 'unknown' });
+        if (!res.headersSent) sendText(res, 500, 'internal error\n', 'text/plain; charset=utf-8');
+        else res.destroy();
+      }
+    }
+    : null;
+
   let server;
   if (options.server) {
     server = options.server(safeHandler);
@@ -4450,6 +4518,8 @@ export async function createCredentialConsole(options = {}) {
     server,
     store,
     handler,
+    publicGuest,
+    publicHandler: safePublicHandler,
     usageMonitor,
     requestMetrics,
     metricsQueryService,
@@ -4461,6 +4531,7 @@ export async function createCredentialConsole(options = {}) {
 async function main() {
   const homeLock = await acquireHomeLock(HOME, { role: 'server' });
   let server;
+  let publicServer = null;
   let shuttingDown = false;
   let releasePromise;
   const releaseHomeLock = () => {
@@ -4479,6 +4550,10 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     const deadline = setTimeout(releaseAndExit, SHUTDOWN_DEADLINE_MS);
+    if (publicServer?.listening) {
+      publicServer.close();
+      publicServer.closeIdleConnections?.();
+    }
     if (server?.listening) {
       server.close(() => {
         clearTimeout(deadline);
@@ -4519,6 +4594,24 @@ async function main() {
     if (ADMIN_AUTH === 'open') {
       log('admin_auth_open', {
         detail: 'no console authentication; reachability is the entire authorization boundary',
+      });
+    }
+    if (created.publicHandler) {
+      // Loopback only, always: the TLS proxy on the public address is the one
+      // thing meant to reach it.
+      publicServer = http.createServer(created.publicHandler);
+      publicServer.on('error', (error) => {
+        log('public_guest_listen_failed', { code: error?.code ?? error?.name ?? 'unknown' });
+      });
+      server.once('close', () => {
+        if (publicServer?.listening) publicServer.close();
+      });
+      publicServer.listen(created.publicGuest.port, '127.0.0.1', () => {
+        log('public_guest_listening', {
+          bind: '127.0.0.1',
+          port: created.publicGuest.port,
+          public_url: created.publicGuest.url,
+        });
       });
     }
     server.listen(PORT, BIND, () => {

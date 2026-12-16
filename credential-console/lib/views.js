@@ -28,6 +28,7 @@ import { isCodexApiKeyAccount, isCodexGatewayAccount } from './codex-api-key.js'
 import { OPENAI_PRICES_AS_OF } from './openai-api-pricing.js';
 import { relayPriceMultiplier } from './relay.js';
 import { GUEST_KEY_MAX_NOTE, GUEST_PROVIDERS, formatMicroUsd } from './guest-keys.js';
+import { PUBLIC_GUEST_PASSPHRASE_HEADER_DISPLAY, guestClientSetup, publicGuestSetup } from './public-guest.js';
 import {
   buildClaudeConversationHookEndpoint,
   CLAUDE_CONVERSATION_HOOK_UPDATER_FILENAME,
@@ -7320,9 +7321,21 @@ export function guestsView({
   keys = [],
   csrf,
   error = null,
+  publicGuest = null,
+  relayModels = [],
   openMode = false,
 } = {}) {
   const byId = new Map(accounts.map((account) => [account.id, account]));
+  // A dropdown of checkboxes: works with no script, and each box is its own
+  // form field, so the server reads every ticked one.
+  const relayPicker = (selected = [], { open = false } = {}) => {
+    const offered = [...new Set([...relayModels, ...selected])];
+    if (!offered.length) return '<p class="muted tiny" data-i18n="guest-relay-none">No third-party model is enabled on this console.</p>';
+    return `<details class="guest-multi"${open ? ' open' : ''}>
+        <summary><span data-i18n="guest-relay-pick">Choose third-party models</span> <span class="muted tiny">(${selected.length}/${offered.length})</span></summary>
+        <div class="guest-multi-list">${offered.map((model, index) => `<label class="guest-check"><input type="checkbox" name="relay_model__${index}" value="${escapeHtml(model)}"${selected.includes(model) ? ' checked' : ''}> <code>${escapeHtml(model)}</code>${relayModels.includes(model) ? '' : ' <span class="pill out" data-i18n="guest-relay-gone">no longer enabled</span>'}</label>`).join('')}</div>
+      </details>`;
+  };
   const alias = (id) => byId.get(id)?.alias ?? '—';
   const pool = accounts.filter((account) => account.guest_pool);
   const activeKeys = keys.filter((key) => !key.revoked_at);
@@ -7372,6 +7385,14 @@ export function guestsView({
       : exhausted
         ? '<span class="pill out" data-i18n="guest-status-exhausted">Allowance used up</span>'
         : '<span class="pill ok" data-i18n="guest-status-active">Active</span>';
+    const publicPill = key.public_access
+      ? ' <span class="pill moved" data-i18n="guest-public-on">Public</span>'
+      : '';
+    const publicToggle = `<form method="post" action="/guests/${encodeURIComponent(key.id)}/public" class="inline">
+        <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+        <input type="hidden" name="enabled" value="${key.public_access ? '0' : '1'}">
+        <button type="submit" class="secondary guest-small" data-i18n="${key.public_access ? 'guest-public-close' : 'guest-public-open'}">${key.public_access ? 'Tailnet only' : 'Allow public use'}</button>
+      </form>`;
     const routes = GUEST_PROVIDERS.filter((provider) => key.devices[provider]).map((provider) => {
       const device = key.devices[provider];
       const moved = device.account_id && device.account_id !== device.home_account_id
@@ -7379,6 +7400,15 @@ export function guestsView({
         : '';
       return `<div class="tiny">${GUEST_PROVIDER_LABELS[provider]}: ${escapeHtml(alias(device.home_account_id))}${moved}${device.revoked && !revoked ? ' <span class="pill out" data-i18n="guest-device-revoked">device revoked</span>' : ''}</div>`;
     }).join('');
+    const relayList = key.relay_models ?? [];
+    const relayRow = relayList.length
+      ? `<div class="tiny"><span data-i18n="guest-relay-short">Third-party</span>: ${relayList.map((model) => `<code>${escapeHtml(model)}</code>`).join(' ')}</div>`
+      : '';
+    const relayEdit = revoked ? '' : `<form method="post" action="/guests/${encodeURIComponent(key.id)}/relay-models" class="guest-relay-edit">
+        <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+        ${relayPicker(relayList)}
+        ${relayModels.length || relayList.length ? '<button type="submit" class="secondary guest-small" data-i18n="guest-relay-save">Save models</button>' : ''}
+      </form>`;
     const lastSeen = Object.values(key.devices)
       .map((device) => device.last_seen_at)
       .filter(Boolean)
@@ -7387,23 +7417,45 @@ export function guestsView({
     const confirm = `Revoke guest key ${key.name}? It stops working at once and cannot be restored.`;
     return `<tr${revoked ? ' class="guest-revoked"' : ''}>
       <td><strong>${escapeHtml(key.name)}</strong>${key.note ? `<div class="muted tiny">${escapeHtml(key.note)}</div>` : ''}<div class="muted tiny">${timeHtml(key.created_at)}${key.created_by ? ` · ${escapeHtml(key.created_by)}` : ''}</div></td>
-      <td>${routes || '—'}</td>
+      <td>${routes || (relayList.length ? '' : '—')}${relayRow}${relayEdit}</td>
       <td>${escapeHtml(formatMicroUsd(key.budget_micro_usd))}${key.topups.length ? `<div class="muted tiny">${key.topups.length} <span data-i18n="guest-topups">top-ups</span></div>` : ''}</td>
-      <td>${escapeHtml(formatMicroUsd(key.spent_micro_usd))}<div class="muted tiny">Claude ${escapeHtml(formatMicroUsd(key.spent_by_provider.claude))} · Codex ${escapeHtml(formatMicroUsd(key.spent_by_provider.codex))}</div></td>
+      <td>${escapeHtml(formatMicroUsd(key.spent_micro_usd))}<div class="muted tiny">Claude ${escapeHtml(formatMicroUsd(key.spent_by_provider.claude))} · Codex ${escapeHtml(formatMicroUsd(key.spent_by_provider.codex))}${key.spent_by_provider.relay ? ` · <span data-i18n="guest-relay-short">Third-party</span> ${escapeHtml(formatMicroUsd(key.spent_by_provider.relay))}` : ''}</div></td>
       <td><strong>${escapeHtml(formatMicroUsd(Math.max(0, remaining)))}</strong></td>
       <td>${Number(key.requests).toLocaleString('en-US')}<div class="muted tiny">${timeHtml(key.last_charged_at ?? lastSeen)}</div></td>
-      <td>${status}</td>
+      <td>${status}${publicPill}</td>
       <td>${revoked ? `<span class="muted tiny">${timeHtml(key.revoked_at)}${key.revoked_by ? ` · ${escapeHtml(key.revoked_by)}` : ''}</span>` : `<form method="post" action="/guests/${encodeURIComponent(key.id)}/top-up" class="inline guest-topup">
         <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
         <input name="amount" required inputmode="decimal" pattern="\\$?[0-9]{1,7}(\\.[0-9]{1,6})?" maxlength="16" autocomplete="off" aria-label="Top-up amount in US dollars" data-placeholder-en="USD" data-placeholder-zh="美元" placeholder="USD">
         <button type="submit" class="secondary guest-small" data-i18n="guest-top-up">Top up</button>
       </form>
+      ${publicToggle}
       <form method="post" action="/guests/${encodeURIComponent(key.id)}/revoke" class="inline" data-confirm="${escapeHtml(confirm)}">
         <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
         <button type="submit" class="danger guest-small" data-i18n="guest-revoke">Revoke</button>
       </form>`}</td>
     </tr>`;
   }).join('');
+
+
+  const publicSetup = publicGuest ? publicGuestSetup(publicGuest) : null;
+  const publicCard = `<article class="card stack" id="guest-public">
+        <div>
+          <h2 data-i18n="guest-public-heading">Public guest entrance</h2>
+          <p class="muted" data-i18n="guest-public-intro">Guest keys normally work only inside the tailnet. A key marked for public use also works at the address below, from anywhere, but only together with the shared passphrase. Member devices never work there.</p>
+        </div>
+        ${publicGuest ? `<dl class="guest-public-facts">
+          <dt data-i18n="guest-public-address">Address</dt><dd><code>${escapeHtml(publicGuest.url)}</code></dd>
+          <dt data-i18n="guest-public-passphrase">Passphrase</dt><dd><code>${escapeHtml(publicGuest.passphrase)}</code> <span class="muted tiny"><span data-i18n="guest-public-header">sent in the header</span> <code>${escapeHtml(PUBLIC_GUEST_PASSPHRASE_HEADER_DISPLAY)}</code></span></dd>
+        </dl>
+        <details>
+          <summary data-i18n="guest-public-template">Settings for a public guest (replace &lt;KEY&gt; with their key)</summary>
+          <h3>Claude Code</h3>
+          <pre>${escapeHtml(publicSetup.claude)}</pre>
+          <h3>Codex · ~/.codex/config.toml</h3>
+          <pre>${escapeHtml(publicSetup.codexConfig)}</pre>
+          <pre>${escapeHtml(publicSetup.codexEnv)}</pre>
+        </details>` : '<p class="notice" data-i18n="guest-public-off">The public entrance is off on this server. It is turned on with CREDENTIAL_CONSOLE_PUBLIC_GUEST_PORT, _URL and _PASSPHRASE.</p>'}
+      </article>`;
 
   return layout('Guest keys', `
     <section class="stack" data-guests-page>
@@ -7412,6 +7464,16 @@ export function guestsView({
       .guest-topup{margin-bottom:6px}
       .guest-topup input{width:96px;flex:0 0 auto;min-height:0;padding:6px 10px}
       .guest-revoked td{opacity:.55}
+      .guest-check{display:flex;align-items:center;gap:8px}
+      .guest-check input{width:auto;flex:0 0 auto}
+      .guest-public-facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0}
+      .guest-public-facts dt{color:var(--muted,#5f6b7a)}
+      .guest-public-facts dd{margin:0}
+      .guest-multi{border:1px solid var(--line,#d8dde6);border-radius:8px;padding:6px 10px;margin-top:4px}
+      .guest-multi summary{cursor:pointer}
+      .guest-multi-list{display:grid;gap:4px;margin-top:6px;max-height:220px;overflow:auto}
+      .guest-relay-edit{margin-top:6px}
+      .guest-relay-edit .guest-multi{font-size:12px}
       .guest-create{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
       .guest-create .wide{grid-column:1 / -1}
       .guest-create input,.guest-create select{width:100%}
@@ -7424,6 +7486,7 @@ export function guestsView({
         </div>
       </header>
       ${error ? `<div class="notice error" role="alert">${escapeHtml(error)}</div>` : ''}
+      ${publicCard}
       <article class="card stack" id="guest-pool">
         <div>
           <h2 data-i18n="guest-pool-heading">Guest account pool</h2>
@@ -7457,9 +7520,13 @@ export function guestsView({
           </label>
           ${accountSelect('claude')}
           ${accountSelect('codex')}
+          <div class="wide"><span data-i18n="guest-create-relay">Third-party models (optional)</span>
+            ${relayPicker()}
+          </div>
           <label class="wide"><span data-i18n="guest-create-note">Note (optional)</span>
             <input name="note" maxlength="${GUEST_KEY_MAX_NOTE}" autocomplete="off">
           </label>
+          <label class="wide guest-check"><input type="checkbox" name="public_access" value="1"> <span data-i18n="guest-create-public">Also usable from the public internet (needs the passphrase as well)</span></label>
           <div class="wide"><button type="submit" data-i18n="guest-create-submit">Issue guest key</button></div>
         </form>` : '<p class="empty muted" data-i18n="guest-create-no-pool">Open at least one account to guests above first.</p>'}
       </article>
@@ -7492,15 +7559,37 @@ export function guestKeyCreatedView({
   token,
   claudeGatewayUrl = null,
   codexGatewayUrl = null,
+  publicGuest = null,
   openMode = false,
 }) {
-  const claude = key.devices.claude && claudeGatewayUrl
-    ? `export ANTHROPIC_BASE_URL=${shellSingleQuote(claudeGatewayUrl)}\nexport ANTHROPIC_AUTH_TOKEN=${shellSingleQuote(token)}\nclaude`
+  // A key with third-party models reaches both routes even without an
+  // account there; without one, its settings make the first model the default.
+  const relayModels = key.relay_models ?? [];
+  const usable = (provider) => Boolean(key.devices[provider]) || relayModels.length > 0;
+  const defaultModel = (provider) => (key.devices[provider] ? null : relayModels[0] ?? null);
+  const tailnet = (provider) => guestClientSetup({
+    claudeUrl: provider === 'claude' && usable('claude') ? claudeGatewayUrl : null,
+    codexUrl: provider === 'codex' && usable('codex') ? codexGatewayUrl : null,
+    token,
+    model: defaultModel(provider),
+  });
+  const claude = tailnet('claude').claude;
+  const { codexConfig, codexEnv } = tailnet('codex');
+  const publicSetup = key.public_access && publicGuest
+    ? {
+      claude: publicGuestSetup({ ...publicGuest, token, providers: usable('claude') ? ['claude'] : [], model: defaultModel('claude') }).claude,
+      ...(() => {
+        const codex = publicGuestSetup({ ...publicGuest, token, providers: usable('codex') ? ['codex'] : [], model: defaultModel('codex') });
+        return { codexConfig: codex.codexConfig, codexEnv: codex.codexEnv };
+      })(),
+    }
     : null;
-  const codexConfig = key.devices.codex && codexGatewayUrl
-    ? `model_provider = "gateway"\n\n[model_providers.gateway]\nname = "gateway"\nbase_url = "${codexGatewayUrl}"\nwire_api = "responses"\nenv_key = "CODEX_GATEWAY_TOKEN"`
-    : null;
-  const codexEnv = codexConfig ? `export CODEX_GATEWAY_TOKEN=${shellSingleQuote(token)}\ncodex` : null;
+  const relayNote = relayModels.length
+    ? `<div class="notice"><span data-i18n="guest-created-relay">Third-party models on this key</span>: <strong>${relayModels.map(escapeHtml).join(', ')}</strong>.
+      <span data-i18n="${key.devices.claude || key.devices.codex ? 'guest-created-relay-switch' : 'guest-created-relay-only'}">${key.devices.claude || key.devices.codex
+    ? 'To use one, set it as the model (in Claude Code: /model followed by its name).'
+    : 'This key has no Claude or Codex account, so the settings below already make the first of them the model.'}</span></div>`
+    : '';
   const block = (id, text) => `<pre id="${id}">${escapeHtml(text)}</pre>
       <div class="setup-actions"><button type="button" class="secondary" data-copy-target="${id}" data-i18n="guest-copy">Copy</button></div>`;
   return layout('Guest key issued', `
@@ -7509,6 +7598,7 @@ export function guestKeyCreatedView({
       <h1 data-i18n="guest-created-heading">Copy this key now</h1>
       <p class="muted" data-i18n="guest-created-intro">It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The gateway address is only reachable from inside the tailnet.</p>
       ${block('guest-key-token', token)}
+      ${relayNote}
       ${claude ? `<h3 data-i18n="guest-created-claude">Claude Code</h3>
       <p class="muted tiny" data-i18n="guest-created-claude-hint">Run in the shell that starts Claude Code, or put the two exports in the shell profile.</p>
       ${block('guest-key-claude', claude)}` : ''}
@@ -7517,6 +7607,15 @@ export function guestKeyCreatedView({
       ${block('guest-key-codex-config', codexConfig)}
       <p class="muted tiny" data-i18n="guest-created-codex-env">Then start Codex with the key in the environment:</p>
       ${block('guest-key-codex-env', codexEnv)}` : ''}
+      ${publicSetup ? `<h2 data-i18n="guest-created-public-heading">From the public internet</h2>
+      <p class="muted tiny" data-i18n="guest-created-public-hint">For a guest outside the tailnet. These settings carry the passphrase as well as the key.</p>
+      ${publicSetup.claude ? `<h3 data-i18n="guest-created-claude">Claude Code</h3>
+      ${block('guest-key-public-claude', publicSetup.claude)}` : ''}
+      ${publicSetup.codexConfig ? `<h3 data-i18n="guest-created-codex">Codex</h3>
+      <p class="muted tiny" data-i18n="guest-created-codex-config">Add to ~/.codex/config.toml (the first line goes above any [section]):</p>
+      ${block('guest-key-public-codex-config', publicSetup.codexConfig)}
+      <p class="muted tiny" data-i18n="guest-created-codex-env">Then start Codex with the key in the environment:</p>
+      ${block('guest-key-public-codex-env', publicSetup.codexEnv)}` : ''}` : ''}
       <div class="notice" data-i18n="guest-created-closing">Closing or refreshing this page permanently hides the key. If it is lost, revoke it and issue another.</div>
       <a class="button secondary" href="/guests" data-i18n="guest-created-back">Back to guest keys</a>
     </section>
