@@ -7327,13 +7327,21 @@ export function guestsView({
 } = {}) {
   const byId = new Map(accounts.map((account) => [account.id, account]));
   // A dropdown of checkboxes: works with no script, and each box is its own
-  // form field, so the server reads every ticked one.
-  const relayPicker = (selected = [], { open = false } = {}) => {
-    const offered = [...new Set([...relayModels, ...selected])];
-    if (!offered.length) return '<p class="muted tiny" data-i18n="guest-relay-none">No third-party model is enabled on this console.</p>';
-    return `<details class="guest-multi"${open ? ' open' : ''}>
-        <summary><span data-i18n="guest-relay-pick">Choose third-party models</span> <span class="muted tiny">(${selected.length}/${offered.length})</span></summary>
-        <div class="guest-multi-list">${offered.map((model, index) => `<label class="guest-check"><input type="checkbox" name="relay_model__${index}" value="${escapeHtml(model)}"${selected.includes(model) ? ' checked' : ''}> <code>${escapeHtml(model)}</code>${relayModels.includes(model) ? '' : ' <span class="pill out" data-i18n="guest-relay-gone">no longer enabled</span>'}</label>`).join('')}</div>
+  // form field, so the server reads every ticked one. The console script only
+  // keeps the chips in the closed box in step with the ticks, and closes the
+  // panel on a click elsewhere.
+  const relayOptions = (selected) => [...new Set([...relayModels, ...selected])].map((model, index) => `<label class="guest-option">
+          <input type="checkbox" name="relay_model__${index}" value="${escapeHtml(model)}"${selected.includes(model) ? ' checked' : ''}>
+          <span class="guest-option-name">${escapeHtml(model)}</span>${relayModels.includes(model) ? '' : ' <span class="pill out" data-i18n="guest-relay-gone">no longer enabled</span>'}
+        </label>`).join('');
+  const relayPicker = (selected = []) => {
+    if (!relayModels.length && !selected.length) return '<p class="muted tiny" data-i18n="guest-relay-none">No third-party model is enabled on this console.</p>';
+    return `<details class="guest-multi" data-guest-multi>
+        <summary class="guest-multi-trigger">
+          <span class="guest-multi-placeholder" data-i18n="guest-relay-pick"${selected.length ? ' hidden' : ''}>Choose third-party models</span>
+          <span class="guest-multi-chips" data-guest-multi-chips>${selected.map((model) => `<span class="guest-chip">${escapeHtml(model)}</span>`).join('')}</span>
+        </summary>
+        <div class="guest-multi-panel">${relayOptions(selected)}</div>
       </details>`;
   };
   const alias = (id) => byId.get(id)?.alias ?? '—';
@@ -7402,13 +7410,16 @@ export function guestsView({
     }).join('');
     const relayList = key.relay_models ?? [];
     const relayRow = relayList.length
-      ? `<div class="tiny"><span data-i18n="guest-relay-short">Third-party</span>: ${relayList.map((model) => `<code>${escapeHtml(model)}</code>`).join(' ')}</div>`
+      ? `<div class="guest-row-models"><span class="muted tiny" data-i18n="guest-relay-short">Third-party</span> ${relayList.map((model) => `<span class="guest-chip">${escapeHtml(model)}</span>`).join(' ')}</div>`
       : '';
-    const relayEdit = revoked ? '' : `<form method="post" action="/guests/${encodeURIComponent(key.id)}/relay-models" class="guest-relay-edit">
-        <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-        ${relayPicker(relayList)}
-        ${relayModels.length || relayList.length ? '<button type="submit" class="secondary guest-small" data-i18n="guest-relay-save">Save models</button>' : ''}
-      </form>`;
+    const relayEdit = revoked || (!relayModels.length && !relayList.length) ? '' : `<details class="guest-relay-edit">
+        <summary class="guest-link" data-i18n="${relayList.length ? 'guest-relay-edit' : 'guest-relay-add'}">${relayList.length ? 'Change third-party models' : 'Add third-party models'}</summary>
+        <form method="post" action="/guests/${encodeURIComponent(key.id)}/relay-models" class="guest-relay-edit-form">
+          <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+          <div class="guest-relay-edit-list">${relayOptions(relayList)}</div>
+          <button type="submit" class="secondary guest-small" data-i18n="guest-relay-save">Save models</button>
+        </form>
+      </details>`;
     const lastSeen = Object.values(key.devices)
       .map((device) => device.last_seen_at)
       .filter(Boolean)
@@ -7419,11 +7430,11 @@ export function guestsView({
       <td><strong>${escapeHtml(key.name)}</strong>${key.note ? `<div class="muted tiny">${escapeHtml(key.note)}</div>` : ''}<div class="muted tiny">${timeHtml(key.created_at)}${key.created_by ? ` · ${escapeHtml(key.created_by)}` : ''}</div></td>
       <td>${routes || (relayList.length ? '' : '—')}${relayRow}${relayEdit}</td>
       <td>${escapeHtml(formatMicroUsd(key.budget_micro_usd))}${key.topups.length ? `<div class="muted tiny">${key.topups.length} <span data-i18n="guest-topups">top-ups</span></div>` : ''}</td>
-      <td>${escapeHtml(formatMicroUsd(key.spent_micro_usd))}<div class="muted tiny">Claude ${escapeHtml(formatMicroUsd(key.spent_by_provider.claude))} · Codex ${escapeHtml(formatMicroUsd(key.spent_by_provider.codex))}${key.spent_by_provider.relay ? ` · <span data-i18n="guest-relay-short">Third-party</span> ${escapeHtml(formatMicroUsd(key.spent_by_provider.relay))}` : ''}</div></td>
+      <td>${escapeHtml(formatMicroUsd(key.spent_micro_usd))}<div class="muted tiny">Claude ${escapeHtml(formatMicroUsd(key.spent_by_provider.claude))} · Codex ${escapeHtml(formatMicroUsd(key.spent_by_provider.codex))}${key.spent_by_provider.relay || (key.relay_models ?? []).length ? ` · <span data-i18n="guest-relay-short">Third-party</span> ${escapeHtml(formatMicroUsd(key.spent_by_provider.relay))}` : ''}</div></td>
       <td><strong>${escapeHtml(formatMicroUsd(Math.max(0, remaining)))}</strong></td>
       <td>${Number(key.requests).toLocaleString('en-US')}<div class="muted tiny">${timeHtml(key.last_charged_at ?? lastSeen)}</div></td>
       <td>${status}${publicPill}</td>
-      <td>${revoked ? `<span class="muted tiny">${timeHtml(key.revoked_at)}${key.revoked_by ? ` · ${escapeHtml(key.revoked_by)}` : ''}</span>` : `<form method="post" action="/guests/${encodeURIComponent(key.id)}/top-up" class="inline guest-topup">
+      <td>${revoked ? `<span class="muted tiny">${timeHtml(key.revoked_at)}${key.revoked_by ? ` · ${escapeHtml(key.revoked_by)}` : ''}</span>` : `<div class="guest-actions"><form method="post" action="/guests/${encodeURIComponent(key.id)}/top-up" class="inline guest-topup">
         <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
         <input name="amount" required inputmode="decimal" pattern="\\$?[0-9]{1,7}(\\.[0-9]{1,6})?" maxlength="16" autocomplete="off" aria-label="Top-up amount in US dollars" data-placeholder-en="USD" data-placeholder-zh="美元" placeholder="USD">
         <button type="submit" class="secondary guest-small" data-i18n="guest-top-up">Top up</button>
@@ -7432,7 +7443,7 @@ export function guestsView({
       <form method="post" action="/guests/${encodeURIComponent(key.id)}/revoke" class="inline" data-confirm="${escapeHtml(confirm)}">
         <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
         <button type="submit" class="danger guest-small" data-i18n="guest-revoke">Revoke</button>
-      </form>`}</td>
+      </form></div>`}</td>
     </tr>`;
   }).join('');
 
@@ -7461,22 +7472,59 @@ export function guestsView({
     <section class="stack" data-guests-page>
       <style>
       .guest-small{width:auto;min-height:0;padding:6px 14px;font-size:12px;flex:0 0 auto}
-      .guest-topup{margin-bottom:6px}
-      .guest-topup input{width:96px;flex:0 0 auto;min-height:0;padding:6px 10px}
+      .guest-actions{display:grid;gap:6px;justify-items:start}
+      .guest-actions form{margin:0}
+      .guest-topup{display:flex;gap:6px;align-items:center}
+      .guest-topup input{width:96px;flex:0 0 auto;min-height:0;margin:0;padding:6px 10px}
+      @media (max-width:800px){
+        .guest-actions{justify-items:stretch}
+        /* Beats the card layout's "every control in the last cell is full
+           width", which squeezed the amount box to nothing beside its button. */
+        [data-guests-page] .table-wrap .guest-actions .guest-topup{display:grid;grid-template-columns:minmax(0,1fr) auto}
+        [data-guests-page] .table-wrap .guest-actions .guest-topup input[name="amount"]{width:100%}
+        [data-guests-page] .table-wrap .guest-actions .guest-topup button.guest-small{width:auto}
+      }
       .guest-revoked td{opacity:.55}
-      .guest-check{display:flex;align-items:center;gap:8px}
-      .guest-check input{width:auto;flex:0 0 auto}
       .guest-public-facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0}
-      .guest-public-facts dt{color:var(--muted,#5f6b7a)}
+      .guest-public-facts dt{color:var(--muted)}
       .guest-public-facts dd{margin:0}
-      .guest-multi{border:1px solid var(--line,#d8dde6);border-radius:8px;padding:6px 10px;margin-top:4px}
-      .guest-multi summary{cursor:pointer}
-      .guest-multi-list{display:grid;gap:4px;margin-top:6px;max-height:220px;overflow:auto}
+      /* The console styles every input as a full-width text box; a checkbox here is just a checkbox. */
+      [data-guests-page] input[type="checkbox"]{width:18px;height:18px;min-height:0;margin:0;padding:0;flex:0 0 18px;border-radius:4px;accent-color:var(--green);cursor:pointer}
+      .guest-field{margin-bottom:12px}
+      .guest-field-label{display:block;font-weight:700;font-size:13px;margin-bottom:6px}
+      .guest-multi{position:relative}
+      .guest-multi-trigger{list-style:none;position:relative;display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-height:44px;padding:7px 40px 7px 12px;border:1px solid #c7d0c7;border-radius:10px;background:#fff;cursor:pointer;font-weight:400;font-size:14px}
+      .guest-multi-trigger::-webkit-details-marker{display:none}
+      .guest-multi-trigger::marker{content:''}
+      .guest-multi-trigger::after{content:'';position:absolute;right:16px;top:50%;width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-70%) rotate(45deg);transition:transform .15s}
+      .guest-multi[open]>.guest-multi-trigger{border-color:var(--green);box-shadow:0 0 0 3px rgba(31,107,79,.12)}
+      .guest-multi[open]>.guest-multi-trigger::after{transform:translateY(-25%) rotate(-135deg)}
+      .guest-multi-placeholder{color:var(--muted)}
+      .guest-multi-placeholder[hidden]{display:none}
+      .guest-multi-chips{display:contents}
+      .guest-chip{display:inline-flex;align-items:center;max-width:100%;padding:2px 10px;border-radius:999px;background:var(--member-soft);color:var(--member);font:600 12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+      .guest-multi-panel{position:absolute;z-index:30;left:0;right:0;top:calc(100% + 6px);display:grid;gap:2px;padding:6px;max-height:300px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 16px 36px rgba(22,33,29,.16)}
+      .guest-option{display:flex;align-items:center;gap:10px;margin:0;padding:9px 10px;border-radius:8px;font-weight:500;cursor:pointer}
+      .guest-option:hover{background:var(--paper)}
+      .guest-option:has(input:checked){background:var(--member-soft)}
+      .guest-option-name{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+      .guest-toggle-row{display:flex;align-items:flex-start;gap:12px;margin:0;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--paper);cursor:pointer;font-weight:400}
+      .guest-toggle-row input[type="checkbox"]{margin-top:2px}
+      .guest-toggle-row strong{display:block;font-size:14px}
+      .guest-toggle-row small{display:block;margin-top:2px;color:var(--muted);font-size:12px}
+      .guest-toggle-row:has(input:checked){border-color:var(--green);background:var(--member-soft)}
+      .guest-row-models{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px}
       .guest-relay-edit{margin-top:6px}
-      .guest-relay-edit .guest-multi{font-size:12px}
+      .guest-link{display:inline;min-height:0;color:var(--green);font-size:12px;font-weight:650;cursor:pointer;list-style:none}
+      .guest-link::-webkit-details-marker{display:none}
+      .guest-link::marker{content:''}
+      .guest-relay-edit-form{display:grid;gap:8px;margin-top:6px;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);min-width:240px}
+      .guest-relay-edit-list{display:grid;gap:2px}
+      .guest-relay-edit-form .guest-option{padding:6px 8px;font-size:13px}
+      .guest-relay-edit-form .guest-small{justify-self:start}
       .guest-create{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
       .guest-create .wide{grid-column:1 / -1}
-      .guest-create input,.guest-create select{width:100%}
+      .guest-create input:not([type="checkbox"]),.guest-create select{width:100%}
       @media (max-width:720px){.guest-create{grid-template-columns:minmax(0,1fr)}}
       </style>
       <header class="metrics-page-hero">
@@ -7513,20 +7561,22 @@ export function guestsView({
         ${pool.length ? `<form method="post" action="/guests" class="guest-create">
           <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
           <label><span data-i18n="guest-create-name">Name</span>
-            <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" maxlength="64" autocomplete="off" data-placeholder-en="who it is for, e.g. alice-acme" data-placeholder-zh="给谁用，例如 alice-acme" placeholder="who it is for, e.g. alice-acme">
+            <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,63}" maxlength="64" autocomplete="off" data-placeholder-en="who it is for, e.g. alice-acme" data-placeholder-zh="给谁用，例如 alice-acme" placeholder="who it is for, e.g. alice-acme">
           </label>
           <label><span data-i18n="guest-create-budget">Allowance (US dollars)</span>
             <input name="budget" required inputmode="decimal" pattern="\\$?[0-9]{1,7}(\\.[0-9]{1,6})?" maxlength="16" autocomplete="off" placeholder="20">
           </label>
           ${accountSelect('claude')}
           ${accountSelect('codex')}
-          <div class="wide"><span data-i18n="guest-create-relay">Third-party models (optional)</span>
+          <div class="wide guest-field"><span class="guest-field-label" data-i18n="guest-create-relay">Third-party models (optional)</span>
             ${relayPicker()}
           </div>
           <label class="wide"><span data-i18n="guest-create-note">Note (optional)</span>
             <input name="note" maxlength="${GUEST_KEY_MAX_NOTE}" autocomplete="off">
           </label>
-          <label class="wide guest-check"><input type="checkbox" name="public_access" value="1"> <span data-i18n="guest-create-public">Also usable from the public internet (needs the passphrase as well)</span></label>
+          <label class="wide guest-toggle-row"><input type="checkbox" name="public_access" value="1">
+            <span><strong data-i18n="guest-create-public">Also usable from the public internet</strong><small data-i18n="guest-create-public-hint">A guest outside the tailnet uses it at the public address, with the passphrase as well.</small></span>
+          </label>
           <div class="wide"><button type="submit" data-i18n="guest-create-submit">Issue guest key</button></div>
         </form>` : '<p class="empty muted" data-i18n="guest-create-no-pool">Open at least one account to guests above first.</p>'}
       </article>
@@ -7594,11 +7644,15 @@ export function guestKeyCreatedView({
       <div class="setup-actions"><button type="button" class="secondary" data-copy-target="${id}" data-i18n="guest-copy">Copy</button></div>`;
   return layout('Guest key issued', `
     <section class="card stack">
+      <style>.guest-created-section{margin:18px 0 0;padding-top:18px;border-top:1px solid var(--line)}</style>
       <div class="notice success"><span data-i18n="guest-created-notice">Guest key issued</span>: <strong>${escapeHtml(key.name)}</strong> · ${escapeHtml(formatMicroUsd(key.budget_micro_usd))}</div>
       <h1 data-i18n="guest-created-heading">Copy this key now</h1>
-      <p class="muted" data-i18n="guest-created-intro">It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The gateway address is only reachable from inside the tailnet.</p>
+      <p class="muted" data-i18n="${publicSetup ? 'guest-created-intro-public' : 'guest-created-intro'}">${publicSetup
+    ? 'It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The first settings work inside the tailnet; those under “From the public internet” work from anywhere.'
+    : 'It is displayed once; the console keeps only a digest and this page cannot be reproduced. Send it to the guest over a private channel. The gateway address is only reachable from inside the tailnet.'}</p>
       ${block('guest-key-token', token)}
       ${relayNote}
+      ${publicSetup && (claude || codexConfig) ? '<h2 class="guest-created-section" data-i18n="guest-created-tailnet-heading">Inside the tailnet</h2>' : ''}
       ${claude ? `<h3 data-i18n="guest-created-claude">Claude Code</h3>
       <p class="muted tiny" data-i18n="guest-created-claude-hint">Run in the shell that starts Claude Code, or put the two exports in the shell profile.</p>
       ${block('guest-key-claude', claude)}` : ''}
@@ -7607,7 +7661,7 @@ export function guestKeyCreatedView({
       ${block('guest-key-codex-config', codexConfig)}
       <p class="muted tiny" data-i18n="guest-created-codex-env">Then start Codex with the key in the environment:</p>
       ${block('guest-key-codex-env', codexEnv)}` : ''}
-      ${publicSetup ? `<h2 data-i18n="guest-created-public-heading">From the public internet</h2>
+      ${publicSetup ? `<h2 class="guest-created-section" data-i18n="guest-created-public-heading">From the public internet</h2>
       <p class="muted tiny" data-i18n="guest-created-public-hint">For a guest outside the tailnet. These settings carry the passphrase as well as the key.</p>
       ${publicSetup.claude ? `<h3 data-i18n="guest-created-claude">Claude Code</h3>
       ${block('guest-key-public-claude', publicSetup.claude)}` : ''}

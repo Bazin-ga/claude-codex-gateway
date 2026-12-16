@@ -131,22 +131,28 @@ export function publicGuestSetup({ url, passphrase, token = null, providers = ['
 }
 
 const PAGE_STYLE = `
-body{font:15px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
-main{max-width:760px;margin:48px auto;padding:0 20px}
-.card{background:#fff;border:1px solid #e1e4ea;border-radius:12px;padding:24px 28px}
-h1{font-size:22px;margin:0 0 8px}h2{font-size:17px;margin:24px 0 6px}
-.muted{color:#5f6b7a}.error{color:#b42318;margin:10px 0}
-form{display:flex;gap:10px;margin-top:16px}
-input{flex:1;font:inherit;padding:9px 12px;border:1px solid #c9ced8;border-radius:8px}
-button{font:inherit;padding:9px 18px;border:0;border-radius:8px;background:#2f6fed;color:#fff;cursor:pointer}
-pre{background:#0f1720;color:#e6edf3;padding:14px 16px;border-radius:8px;overflow:auto;font-size:13px;white-space:pre}
-code{background:#eef1f5;padding:1px 5px;border-radius:4px}`;
+*{box-sizing:border-box}
+body{font:15px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;margin:0;background:#f3f5ef;color:#16211d}
+main{max-width:760px;margin:56px auto;padding:0 16px}
+.brand{display:flex;align-items:center;gap:10px;margin:0 0 16px 4px;font-weight:750;letter-spacing:.01em}
+.brand span{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:#1f6b4f;color:#fff;font-size:15px}
+.card{background:#fffefa;border:1px solid #d9dfd7;border-radius:18px;padding:28px;box-shadow:0 10px 30px rgba(22,33,29,.06)}
+h1{font-size:22px;line-height:1.3;margin:0 0 8px}h2{font-size:17px;margin:26px 0 6px}
+.muted{color:#60706a}.error{color:#a33a31;background:#fbeceb;border-radius:10px;padding:8px 12px;margin:12px 0 0}
+form{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+input{flex:1 1 220px;min-width:0;font:inherit;padding:10px 12px;border:1px solid #c7d0c7;border-radius:10px;background:#fff}
+input:focus{outline:none;border-color:#1f6b4f;box-shadow:0 0 0 3px rgba(31,107,79,.14)}
+button{flex:0 0 auto;font:inherit;font-weight:700;padding:10px 20px;border:0;border-radius:10px;background:#1f6b4f;color:#fff;cursor:pointer}
+button:hover{background:#124333}
+pre{background:#132019;color:#e6efe9;padding:14px 16px;border-radius:12px;overflow:auto;font-size:13px;white-space:pre}
+code{background:#eef2ec;padding:1px 6px;border-radius:5px}
+@media (max-width:480px){main{margin:28px auto}.card{padding:22px 18px}button{flex:1 1 100%}}`;
 
 function page(body) {
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>Token Share</title><style>${PAGE_STYLE}</style></head>
-<body><main><div class="card">${body}</div></main></body></html>`;
+<body><main><div class="brand"><span>T</span>Token Share</div><div class="card">${body}</div></main></body></html>`;
 }
 
 function passphraseForm({ error = false } = {}) {

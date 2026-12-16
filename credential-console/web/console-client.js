@@ -480,6 +480,8 @@ const translations = {
   'guest-created-codex-env': '然后带着环境变量里的 Key 启动 Codex：',
   'guest-created-closing': '关闭或刷新本页后 Key 将永久隐藏。如果丢失，请吊销后重新发放。',
   'guest-created-public-heading': '公网使用（tailnet 外）',
+  'guest-created-tailnet-heading': '在 tailnet 内使用',
+  'guest-created-intro-public': '它只显示这一次；控制台只保存摘要，本页无法重现。请通过私密渠道发给访客。前一套配置在 tailnet 内使用；「公网使用」下面的配置在任何地方都能用。',
   'guest-created-public-hint': '给不在 tailnet 里的访客用。这些配置里除了 Key 还带着访问口令。',
   'guest-public-heading': '公网访客入口',
   'guest-public-intro': '访客 Key 默认只能在 tailnet 内使用。开启「公网使用」的 Key 还可以从任何地方通过下面的地址使用，但必须同时带上访问口令。会员设备的令牌在这个入口一律无效。',
@@ -491,7 +493,10 @@ const translations = {
   'guest-public-on': '公网',
   'guest-public-open': '开启公网使用',
   'guest-public-close': '改回仅 tailnet',
-  'guest-create-public': '同时允许从公网使用（还需要访问口令）',
+  'guest-create-public': '同时允许从公网使用',
+  'guest-create-public-hint': '不在 tailnet 里的访客可以通过公网地址使用，同时还需要访问口令。',
+  'guest-relay-edit': '修改第三方模型',
+  'guest-relay-add': '添加第三方模型',
   'guest-create-relay': '第三方模型（可选）',
   'guest-relay-pick': '选择第三方模型',
   'guest-relay-none': '本控制台没有启用任何第三方模型。',
@@ -2040,6 +2045,36 @@ document.addEventListener('submit', async (event) => {
     if (button) button.disabled = false;
     if (select) select.disabled = false;
   }
+});
+
+// Guest keys: the third-party model dropdown. Its ticks are plain form
+// fields; this only mirrors them as chips in the closed box, and closes the
+// panel on a click elsewhere or Escape, as a select would.
+function syncGuestMulti(details) {
+  const chips = details.querySelector('[data-guest-multi-chips]');
+  if (!chips) return;
+  const names = [...details.querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  chips.replaceChildren(...names.map((name) => {
+    const chip = document.createElement('span');
+    chip.className = 'guest-chip';
+    chip.textContent = name;
+    return chip;
+  }));
+  const placeholder = details.querySelector('.guest-multi-placeholder');
+  if (placeholder) placeholder.hidden = names.length > 0;
+}
+document.addEventListener('change', (event) => {
+  const details = event.target.closest?.('[data-guest-multi]');
+  if (details) syncGuestMulti(details);
+});
+document.addEventListener('click', (event) => {
+  for (const details of document.querySelectorAll('[data-guest-multi][open]')) {
+    if (!details.contains(event.target)) details.open = false;
+  }
+}, true);
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  for (const details of document.querySelectorAll('[data-guest-multi][open]')) details.open = false;
 });
 
 document.addEventListener('click', async (event) => {
