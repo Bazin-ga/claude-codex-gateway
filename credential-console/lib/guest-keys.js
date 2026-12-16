@@ -21,8 +21,22 @@
 import { sha256 } from './security.js';
 import { claudeApiCostMicroUsd } from './claude-api-pricing.js';
 import { OPENAI_LONG_CONTEXT_ABOVE, openaiApiCostUsd } from './openai-api-pricing.js';
+import { relayCostUsd, relayModelName } from './relay.js';
 
 export const GUEST_PROVIDERS = Object.freeze(['claude', 'codex']);
+/** Where a guest's spend is counted: the two subscriptions, and third-party models. */
+export const GUEST_CHARGE_BUCKETS = Object.freeze(['claude', 'codex', 'relay']);
+export const GUEST_RELAY_MAX_MODELS = 32;
+/**
+ * What a third-party turn is charged when nothing in the console prices its
+ * model: DeepSeek V4 Flash as TensorisAI lists it, in dollars per million
+ * tokens. Only reached for a chain none of whose sources has a price.
+ */
+export const GUEST_RELAY_FALLBACK_PRICE = Object.freeze({
+  input_usd_per_m: 0.278,
+  cached_input_usd_per_m: 0.0278,
+  output_usd_per_m: 1.111,
+});
 export const GUEST_KEY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const GUEST_KEY_MAX_ACTIVE = 200;
 export const GUEST_KEY_MAX_NOTE = 200;
@@ -52,6 +66,91 @@ export const GUEST_CLAUDE_USAGE_LIMITS = Object.freeze({
 
 export function isGuestDevice(device) {
   return typeof device?.guest_key_id === 'string' && device.guest_key_id.length > 0;
+}
+
+/** Third-party model names from a form or a caller: valid, distinct, bounded. */
+export function normalizeGuestRelayModels(value) {
+  const list = Array.isArray(value) ? value : (value === undefined || value === null || value === '' ? [] : [value]);
+  const names = [];
+  for (const entry of list) {
+    const name = relayModelName(entry);
+    if (!name) throw new Error(`"${String(entry).slice(0, 80)}" is not a model name`);
+    if (!names.includes(name)) names.push(name);
+  }
+  if (names.length > GUEST_RELAY_MAX_MODELS) throw new Error(`at most ${GUEST_RELAY_MAX_MODELS} third-party models per key`);
+  return names;
+}
+
+/** A stored key's third-party models, whatever shape an older record has. */
+export function guestRelayModelList(key) {
+  return Array.isArray(key?.relay_models) ? key.relay_models.filter((name) => typeof name === 'string') : [];
+}
+
+/**
+ * The device a key answers as on a provider it has no account on, when it has
+ * third-party models: it reaches those models and is refused everything else.
+ * Not stored — it has no account, and every stored device has one — and the
+ * same for both providers, so its metrics read as one machine.
+ */
+export function guestRelayOnlyDevice(key) {
+  return Object.freeze({
+    id: `guest-relay-${key.id}`,
+    guest_key_id: key.id,
+    guest_relay_only: true,
+    account_id: null,
+    member_label: `guest:${key.name}`,
+    name: key.name,
+    machine_id: guestMachineId(key.id),
+    revoked_at: null,
+  });
+}
+
+export function isGuestRelayOnlyDevice(device) {
+  return isGuestDevice(device) && device.guest_relay_only === true;
+}
+
+/** What a key with no account here is told when it asks for anything but its models. */
+export function guestRelayOnlyMessage(models) {
+  const list = models.length ? models.join(', ') : 'none';
+  return `This guest key can only use these models: ${list}. Set the model to one of them. `
+    + `此访客 Key 只能使用这些模型：${models.length ? models.join('、') : '无'}，请把模型设为其中之一。`;
+}
+
+const pricedRow = (row) => (row && (row.billing || row.input_usd_per_m > 0 || row.output_usd_per_m > 0) ? row : null);
+
+/**
+ * The price a guest's third-party turn is charged at. The source that served
+ * it, if it has a price; else the dearest priced source of the model's chain
+ * — a source that costs the team nothing, such as an in-house server, is not
+ * free to a guest; else the platform's list price for the model; else
+ * GUEST_RELAY_FALLBACK_PRICE.
+ */
+export function guestRelayPrice({ servedPrice = null, chain = null, platformRow = () => null, model = null }) {
+  const served = pricedRow(servedPrice);
+  if (served) return { row: served, priced: true };
+  let dearest = null;
+  for (const source of chain?.sources ?? []) {
+    const row = pricedRow(source.price ?? (source.kind === 'platform' ? platformRow(source.upstream_model) : null));
+    if (!row) continue;
+    const weight = relayCostUsd(row, { inputTokens: 1e6, outputTokens: 1e6 }) ?? 0;
+    if (!dearest || weight > dearest.weight) dearest = { row, weight };
+  }
+  if (dearest) return { row: dearest.row, priced: true };
+  const listed = pricedRow(platformRow(model));
+  if (listed) return { row: listed, priced: true };
+  return { row: GUEST_RELAY_FALLBACK_PRICE, priced: false };
+}
+
+/** One third-party turn's cost in whole micro-dollars, from its usage columns. */
+export function guestRelayCostMicroUsd(row, usage) {
+  const count = (value) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const usd = relayCostUsd(row, {
+    // A cache write is billed as input by these platforms.
+    inputTokens: count(usage?.inputTokens) + count(usage?.cacheCreationInputTokens),
+    outputTokens: count(usage?.outputTokens),
+    cacheReadInputTokens: count(usage?.cacheReadInputTokens),
+  });
+  return Math.max(0, Math.ceil((usd ?? 0) * 1e6 - 1e-6));
 }
 
 /** Whether an account is open to guest keys. */

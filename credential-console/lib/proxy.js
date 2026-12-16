@@ -1,3 +1,4 @@
+import { isPublicEntrance } from './public-guest.js';
 import { ACCOUNT_RESTRICTED_MESSAGE } from './account-restriction.js';
 import http from 'node:http';
 import https from 'node:https';
@@ -43,7 +44,9 @@ import {
   GUEST_CLAUDE_USAGE_LIMITS,
   chargeGuestRequest,
   guestBudgetMessage,
+  guestRelayOnlyMessage,
   isGuestDevice,
+  isGuestRelayOnlyDevice,
 } from './guest-keys.js';
 
 /**
@@ -379,7 +382,8 @@ export async function handleClaudeProxy(req, res, {
   }
 
   const token = deviceToken(req);
-  const device = token ? store.deviceByToken(token, 'claude') : null;
+  const publicEntrance = isPublicEntrance(req);
+  const device = token ? store.deviceByToken(token, 'claude', { publicEntrance }) : null;
   if (!device) {
     const ip = sourceIp(req);
     if (rateLimited(authFailures, ip, AUTH_FAILURE_LIMIT)) {
@@ -397,11 +401,27 @@ export async function handleClaudeProxy(req, res, {
     return;
   }
 
+
+  // A guest key with third-party models and no Claude account answers here as
+  // a device that reaches those models and nothing else.
+  if (isGuestRelayOnlyDevice(device)) {
+    if (relay && req.method === 'POST' && upstreamPath === '/v1/messages') {
+      const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath });
+      if (relayed.handled) return;
+    }
+    log('claude_proxy_guest_relay_only_refused', { device_id: device.id, guest_key_id: device.guest_key_id, path: upstreamPath });
+    refuseAfterDraining(req, res, () => sendJson(res, 403, {
+      type: 'error',
+      error: { type: 'permission_error', message: guestRelayOnlyMessage(store.guestRelayModels?.(device) ?? []) },
+    }, { 'x-should-retry': 'false' }), { limitBytes: MAX_REQUEST_BYTES });
+    return;
+  }
+
   // A turn naming an allowed third-party model goes to that platform instead
   // of to an account. Any other turn carries on below, with the bytes read to
   // find out put back in front of the body by the gate code.
-  // A guest key is an allowance on the subscription accounts only: its turns
-  // are never handed to a third-party platform.
+  // A guest key's turn goes to a third-party platform only for a model its
+  // key names; the relay judges that, and charges the key for it.
   const guestDevice = isGuestDevice(device);
   let relayPrefix = null;
   if (geminiBridge && !guestDevice) {
@@ -409,7 +429,7 @@ export async function handleClaudeProxy(req, res, {
     if (bridged.handled) return;
     relayPrefix = bridged.prefix;
   }
-  if (relay && upstreamPath === '/v1/messages' && !guestDevice) {
+  if (relay && upstreamPath === '/v1/messages') {
     const relayed = await relay.intercept(req, res, { device, kind: 'messages', path: upstreamPath, prefix: relayPrefix });
     if (relayed.handled) return;
     relayPrefix = relayed.prefix;

@@ -477,7 +477,7 @@ test('spend is counted at once, written shortly after, and survives a restart', 
   const reopened = await new CredentialStore(home).init();
   const [saved] = reopened.publicGuestKeys();
   assert.equal(saved.spent_micro_usd, 39_040);
-  assert.deepEqual(saved.spent_by_provider, { claude: 39_000, codex: 40 });
+  assert.deepEqual(saved.spent_by_provider, { claude: 39_000, codex: 40, relay: 0 });
   assert.equal(saved.requests, 3);
   assert.ok(saved.last_charged_at);
 
@@ -536,7 +536,10 @@ test('nothing but the two subscription proxies looks a token up as a guest key',
       if (match[1].includes(',')) withProvider.push(`${file.pathname.split('/').at(-1)}: ${match[1]}`);
     }
   }
-  assert.deepEqual(withProvider.sort(), ["codex-proxy.js: token, 'codex'", "proxy.js: token, 'claude'"]);
+  assert.deepEqual(withProvider.sort(), [
+    "codex-proxy.js: token, 'codex', { publicEntrance }",
+    "proxy.js: token, 'claude', { publicEntrance }",
+  ]);
 });
 
 // --- the gateways -----------------------------------------------------------
@@ -679,7 +682,7 @@ test('a guest is charged list price for every answer on either gateway', { timeo
   assert.match(codex.text, /response\.completed/);
   const after = await spent(store, key.id, 39_040);
   assert.equal(after.spent_micro_usd, 39_040);
-  assert.deepEqual(after.spent_by_provider, { claude: 39_000, codex: 40 });
+  assert.deepEqual(after.spent_by_provider, { claude: 39_000, codex: 40, relay: 0 });
   assert.equal(after.requests, 2);
 
   // Each provider's request went out on that provider's pool account.
@@ -766,9 +769,11 @@ test('an answer cut short is charged for what streamed, and an error for nothing
   assert.equal(after.requests, 1);
 });
 
-test('a guest turn is never handed to a third-party platform', { timeout: 20_000 }, async (t) => {
+test('a guest turn is offered to the relay, which decides by the key', { timeout: 20_000 }, async (t) => {
+  // Which models a key may use is the relay's to judge (see guest-relay
+  // tests); a turn the relay does not take goes to the key's own account.
   const { store, accounts, member } = await fleet(t);
-  const { token } = await issue(store, accounts);
+  const { key, token } = await issue(store, accounts);
   const intercepted = [];
   const relay = {
     intercept: async (req, res, { device, kind }) => {
@@ -779,9 +784,13 @@ test('a guest turn is never handed to a third-party platform', { timeout: 20_000
   const gateway = await gateways(t, { store, answer: answerBoth, relay });
   assert.equal((await gateway.messages(token)).status, 200);
   assert.equal((await gateway.responses(token)).status, 200);
-  assert.deepEqual(intercepted, [], 'the relay is not even asked');
+  assert.deepEqual(intercepted, [
+    { device: key.devices.claude.device_id, kind: 'messages' },
+    { device: key.devices.codex.device_id, kind: 'responses' },
+  ]);
+  assert.deepEqual(store.guestRelayModels(store.deviceByToken(token, 'claude')), []);
   assert.equal((await gateway.messages(member.token)).status, 200);
-  assert.deepEqual(intercepted, [{ device: member.device.id, kind: 'messages' }]);
+  assert.equal(intercepted.at(-1).device, member.device.id);
 });
 
 // --- the console ------------------------------------------------------------

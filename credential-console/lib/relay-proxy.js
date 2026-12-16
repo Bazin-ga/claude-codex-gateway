@@ -1,5 +1,12 @@
 import { Buffer } from 'node:buffer';
-import { sendJson } from './http.js';
+import { refuseAfterDraining, sendJson } from './http.js';
+import {
+  guestBudgetMessage,
+  guestRelayCostMicroUsd,
+  guestRelayOnlyMessage,
+  guestRelayPrice,
+  isGuestDevice,
+} from './guest-keys.js';
 import { deviceToken } from './device-auth.js';
 import {
   AUTH_FAILURE_LIMIT,
@@ -253,6 +260,50 @@ export function createRelay({
   ])];
   const platformAlias = () => `relay:${settings().name ?? 'platform'}`;
 
+  /**
+   * Whether a guest device may run `model`: a model its key names, or another
+   * name of the same chain. Anything else is not a guest's to ask for.
+   */
+  const guestAllows = (device, model) => {
+    if (typeof model !== 'string') return false;
+    const models = store.guestRelayModels?.(device) ?? [];
+    if (models.includes(model)) return true;
+    const chains = store.relayChains();
+    const chain = relayChainFor(chains, model);
+    return Boolean(chain && models.some((name) => relayChainFor(chains, name) === chain));
+  };
+  /** A guest's answered third-party turn, charged to its key. Never throws. */
+  const chargeGuest = (device, { alias, model, usage }) => {
+    try {
+      const chain = relayChainFor(store.relayChains(), model);
+      const source = chain?.sources.find((entry) => `relay:${entry.name}` === alias) ?? null;
+      const platformRow = (name) => catalog?.row?.(name) ?? null;
+      const servedPrice = source
+        ? (source.price ?? (source.kind === 'platform' ? platformRow(source.upstream_model) : null))
+        : (alias === platformAlias() ? platformRow(model) : null);
+      const { row, priced } = guestRelayPrice({ servedPrice, chain, platformRow, model });
+      const microUsd = guestRelayCostMicroUsd(row, usage);
+      store.chargeGuestKey?.(device.guest_key_id, { provider: 'relay', microUsd });
+      if (!priced || usage?.usageState !== 'complete') {
+        log('guest_key_charge_approximate', {
+          guest_key_id: device.guest_key_id,
+          device_id: device.id,
+          model,
+          source: alias,
+          priced,
+          usage_state: usage?.usageState ?? null,
+          micro_usd: microUsd,
+        });
+      }
+    } catch (error) {
+      log('guest_key_charge_failed', {
+        guest_key_id: device.guest_key_id,
+        device_id: device.id,
+        code: error?.code ?? error?.name ?? 'unknown',
+      });
+    }
+  };
+
   /** A platform source below its balance line. An unread balance is not a low one. */
   const balanceLow = (source) => {
     if (source.kind !== 'platform' || source.min_balance_usd === null) return false;
@@ -334,7 +385,32 @@ export function createRelay({
         upstreamRequestId: null,
         ...usage,
       }, { accountId: RELAY_ACCOUNT_ID, deviceId: device.id });
+      // A guest pays for whatever a source answered, cut short or not.
+      if (guest && statusCode >= 200 && statusCode < 300) chargeGuest(device, { alias, model, usage });
     };
+    const guest = isGuestDevice(device);
+
+    // A guest key whose allowance is spent is refused before anything is sent.
+    if (guest) {
+      const budget = store.guestKeyBudget?.(device) ?? null;
+      if (!budget || budget.exhausted) {
+        log('relay_proxy_guest_budget_exhausted', {
+          device_id: device.id,
+          guest_key_id: device.guest_key_id,
+          spent_micro_usd: budget?.spentMicroUsd ?? null,
+          budget_micro_usd: budget?.budgetMicroUsd ?? null,
+        });
+        record({ statusCode: 403, outcome: 'guest_budget_exhausted' });
+        refuseAfterDraining(req, res, () => sendJson(res, 403, errorBody(kind, 'permission_error', guestBudgetMessage({
+          name: budget?.name ?? device.name,
+          budgetMicroUsd: budget?.budgetMicroUsd ?? 0,
+          revoked: !budget || budget.revoked,
+        })), { 'x-should-retry': 'false', 'x-gateway-guest-budget': 'exhausted', Connection: 'close' }), {
+          limitBytes: MAX_REQUEST_BYTES,
+        });
+        return;
+      }
+    }
 
     if (rateLimited(deviceRequests, device.id, DEVICE_REQUEST_LIMIT)) {
       record({ statusCode: 429, outcome: 'rejected' });
@@ -382,6 +458,13 @@ export function createRelay({
     }
     const requestedModel = typeof parsed?.model === 'string' ? parsed.model : null;
     const streaming = parsed?.stream === true;
+    // Judged on the parsed body, like the allow-list below.
+    if (guest && !guestAllows(device, requestedModel)) {
+      log('relay_proxy_guest_model_refused', { device_id: device.id, guest_key_id: device.guest_key_id, model: requestedModel });
+      record({ statusCode: 403, outcome: 'model_blocked', model: requestedModel, stream: streaming, requestBytes: body.length });
+      sendJson(res, 403, errorBody(kind, 'permission_error', guestRelayOnlyMessage(store.guestRelayModels?.(device) ?? [])));
+      return;
+    }
     const target = destination(requestedModel);
     if (!target) {
       log('relay_proxy_model_refused', { device_id: device.id, model: requestedModel });
@@ -739,6 +822,7 @@ export function createRelay({
     }
     const model = prefix.scanner.snapshot().model ?? prefix.model;
     if (!allows(model)) return { handled: false, prefix };
+    if (isGuestDevice(device) && !guestAllows(device, model)) return { handled: false, prefix };
     await forward(req, res, { device, kind, head: prefix.head, ended: prefix.ended, path, authenticatedAtMs });
     return { handled: true, prefix: null };
   }
@@ -786,5 +870,5 @@ export function createRelay({
     await forward(req, res, { device, kind, path });
   }
 
-  return { active, allows, intercept, handle, settings, sourceStates };
+  return { active, allows, allowedModels, intercept, handle, settings, sourceStates };
 }
