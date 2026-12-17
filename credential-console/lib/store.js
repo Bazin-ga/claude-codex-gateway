@@ -987,11 +987,8 @@ export class CredentialStore {
    * `deleteAccount` applies exactly this plan, so the operator confirms the
    * same effects that then happen.
    *
-   * A device whose traffic currently goes to the account is revoked rather
-   * than moved: picking another account for it decides whose allowance that
-   * device spends, and a deletion is not the place to make that choice. An
-   * operator who wants to keep the device switches it first, and the plan
-   * then shows it as rebound instead.
+   * A device on a temporary backup can return to its authorized home.
+   * Never pick a new billing account for a device during deletion.
    */
   accountDeletionPlan(id) {
     const account = this.accountById(id);
@@ -1015,7 +1012,10 @@ export class CredentialStore {
         || device.account_failover?.account_id === id;
       if (!touches) continue;
       const summary = { id: device.id, name: device.name, member_label: device.member_label };
-      if (policy.selectedAccountId === id || !this.accountById(policy.selectedAccountId)) {
+      const home = policy.selectedAccountId === id && this.#failbackHome(device, policy);
+      if (home) {
+        devicesRebound.push({ ...summary, selected_account_id: home.id, failback: true });
+      } else if (policy.selectedAccountId === id || !this.accountById(policy.selectedAccountId)) {
         devicesRevoked.push(summary);
       } else {
         devicesRebound.push({ ...summary, selected_account_id: policy.selectedAccountId });
@@ -1058,7 +1058,8 @@ export class CredentialStore {
    * repeat the alias back. Checked here rather than only in the route, because
    * two copies of a "safe to delete" test drift apart.
    *
-   * Applies `accountDeletionPlan`: devices on the account are revoked, devices
+   * Applies `accountDeletionPlan`: temporary traffic returns home when safe,
+   * remaining devices on the account are revoked, devices
    * that merely list it lose it from their allowlist, and failover chains drop
    * it. An imported codex home is left on disk; the row was only a pointer to
    * it and its refresh timer belongs to the host, not to this store.
@@ -1072,12 +1073,19 @@ export class CredentialStore {
       }
       const plan = this.accountDeletionPlan(id);
       const revokedIds = new Set(plan.devices_revoked.map((device) => device.id));
+      const returns = new Map(plan.devices_rebound.filter((row) => row.failback)
+        .map((row) => [row.id, row.selected_account_id]));
       const actorLabel = typeof actor === 'string' && actor ? actor.slice(0, 160) : null;
       const stateBefore = structuredClone(this.state);
       try {
         const prunedPolicies = [];
         const at = nowIso();
         for (const device of this.state.devices) {
+          if (returns.has(device.id)) {
+            this.#applyFailback(device, this.#deviceAccountPolicy(device),
+              this.accountById(returns.get(device.id)), 'account_deleted', actorLabel);
+            prunedPolicies.push(device.id);
+          }
           if (revokedIds.has(device.id)) {
             device.revoked_at = at;
             delete device.account_failover;
@@ -1096,7 +1104,7 @@ export class CredentialStore {
             // The account a device was issued on is shown on every page that
             // lists it; point it at where the device actually goes now.
             device.account_id = device.selected_account_id;
-            prunedPolicies.push(device.id);
+            if (!prunedPolicies.includes(device.id)) prunedPolicies.push(device.id);
           }
           if (device.account_failover && !device.revoked_at) {
             const marker = device.account_failover;
@@ -1441,6 +1449,35 @@ export class CredentialStore {
     });
   }
 
+  #failbackHome(device, policy) {
+    const marker = device.account_failover;
+    if (!marker) return null;
+    const home = this.accountById(marker.home_account_id);
+    return home && home.id !== marker.account_id && home.provider === this.accountById(marker.account_id)?.provider
+      && policy.selectedAccountId === marker.account_id
+      && policy.allowedAccountIds.includes(home.id)
+      && !this.failoverCandidateProblem(home) ? home : null;
+  }
+
+  #applyFailback(device, policy, home, reason, actor) {
+    const marker = device.account_failover;
+    delete device.account_failover;
+    device.selected_account_id = home.id;
+    const added = Array.isArray(marker.allowed_added) ? marker.allowed_added : [];
+    const allowed = policy.allowedAccountIds.filter(
+      (id) => id === home.id || id === device.account_id || !added.includes(id),
+    );
+    device.allowed_account_ids = allowed;
+    this.audit('device_account_failback', this.#deviceAccountAudit({
+      device,
+      previousAccountId: policy.selectedAccountId,
+      nextAccountId: home.id,
+      outcome: 'success',
+      reason,
+      actor,
+    }));
+  }
+
   /**
    * Put a failed-over device back on its home account. A device somebody has
    * since moved by hand has no marker any more and is left alone.
@@ -1452,38 +1489,17 @@ export class CredentialStore {
       if (!marker || device.revoked_at) return { outcome: 'noop' };
       const before = this.#captureDeviceAccountFields(device);
       const policy = this.#deviceAccountPolicy(device);
-      const home = this.accountById(marker.home_account_id);
-      const back = policy.selectedAccountId === marker.account_id
-        && home
-        && policy.allowedAccountIds.includes(home.id)
-        && !this.failoverCandidateProblem(home);
-      delete device.account_failover;
-      // Returned from the console by a person: like any account chosen by
-      // hand, it is not moved again for expiring quota for a while.
-      if (back && !String(actor).startsWith('gateway:')) device.account_chosen_at = nowIso();
-      if (back) {
-        device.selected_account_id = home.id;
-        const added = Array.isArray(marker.allowed_added) ? marker.allowed_added : [];
-        const allowed = policy.allowedAccountIds.filter(
-          (id) => id === home.id || id === device.account_id || !added.includes(id),
-        );
-        device.allowed_account_ids = allowed;
-        this.audit('device_account_failback', this.#deviceAccountAudit({
-          device,
-          previousAccountId: policy.selectedAccountId,
-          nextAccountId: home.id,
-          outcome: 'success',
-          reason,
-          actor,
-        }));
-      }
+      const home = this.#failbackHome(device, policy);
+      if (!home) delete device.account_failover;
+      if (home && !String(actor).startsWith('gateway:')) device.account_chosen_at = nowIso();
+      if (home) this.#applyFailback(device, policy, home, reason, actor);
       try {
         await this.persist();
       } catch (error) {
         this.#restoreDeviceAccountFields(device, before);
         throw error;
       }
-      return { outcome: back ? 'success' : 'cleared' };
+      return { outcome: home ? 'success' : 'cleared' };
     });
   }
 

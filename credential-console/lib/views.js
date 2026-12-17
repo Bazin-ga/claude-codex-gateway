@@ -6233,7 +6233,7 @@ export function accountDeleteView({ plan, accounts = [], csrf, error = null, ope
           ? `<p class="muted tiny" data-i18n="delete-account-revoked-hint">These devices send their traffic to this account. To keep one, switch it to another account first, then come back.</p><ul>${plan.devices_revoked.map((device) => deviceLine(device)).join('')}</ul>`
           : '')}
         ${deleteSection('delete-account-rebound', 'Devices that keep working', plan.devices_rebound.length
-          ? `<p class="muted tiny" data-i18n="delete-account-rebound-hint">These devices list this account but currently use another one; it is removed from their allowed accounts.</p><ul>${plan.devices_rebound.map((device) => deviceLine(device, ` → ${escapeHtml(aliasOf(device.selected_account_id))}`)).join('')}</ul>`
+          ? `<p class="muted tiny" data-i18n="delete-account-rebound-hint">Devices on a temporary backup return to their eligible home account. Other devices keep their current account. The deleted account is removed from their choices.</p><ul>${plan.devices_rebound.map((device) => deviceLine(device, ` → ${escapeHtml(aliasOf(device.selected_account_id))}`)).join('')}</ul>`
           : '')}
         ${deleteSection('delete-account-failover', 'Failover chains it is removed from', plan.failover_pruned.length
           ? `<ul>${plan.failover_pruned.map((entry) => `<li><strong>${escapeHtml(entry.alias)}</strong>${entry.disabled ? ' <span class="muted tiny" data-i18n="delete-account-failover-off">(chain becomes empty and is turned off)</span>' : ''}</li>`).join('')}</ul>`
