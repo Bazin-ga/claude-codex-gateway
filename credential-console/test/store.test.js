@@ -1486,3 +1486,61 @@ test('deleteAccount restores account, policies, and audit when persistence fails
     primary.id,
   );
 });
+
+test('deleting a temporary backup returns multi-hop devices atomically and preserves authentication', async () => {
+  const { home, store } = await newStore();
+  const add = (alias) => store.addAccount({ provider: 'claude', alias, credential: { oauth_token: 'fixture' } });
+  const primary = await add('primary');
+  const first = await add('first');
+  const last = await add('last');
+  const { device, token } = await store.issueDeviceCredential({
+    accountId: primary.id, memberLabel: 'member', deviceName: 'traveller',
+  });
+  for (const [from, to] of [[primary, first], [first, last]]) {
+    await store.failoverDeviceAccount({ deviceId: device.id, fromAccountId: from.id, toAccountId: to.id });
+  }
+  const before = structuredClone(store.state);
+  const plan = store.accountDeletionPlan(last.id);
+  assert.deepEqual(plan.devices_revoked, []);
+  assert.deepEqual(plan.devices_rebound.map((row) => [row.id, row.selected_account_id]), [[device.id, primary.id]]);
+  assert.deepEqual(store.state, before);
+
+  const persist = store.persist;
+  store.persist = async () => { throw new Error('write failed'); };
+  await assert.rejects(store.deleteAccount(last.id, { confirmAlias: last.alias }), /write failed/);
+  assert.deepEqual(store.state, before);
+  store.persist = persist;
+  await store.deleteAccount(last.id, { confirmAlias: last.alias, actor: 'ops' });
+  const reopened = await new CredentialStore(home).init();
+  const restored = reopened.deviceByToken(token);
+  assert.equal(restored.id, device.id);
+  assert.equal(restored.selected_account_id, primary.id);
+  assert.deepEqual(restored.allowed_account_ids, [primary.id]);
+  assert.equal(restored.account_failover, undefined);
+  const event = reopened.state.audit.find((row) => row.event === 'device_account_failback');
+  assert.equal(event.previous_account_id, last.id);
+  assert.equal(event.next_account_id, primary.id);
+  assert.equal(event.reason, 'account_deleted');
+  assert.equal(event.actor, 'ops');
+});
+
+test('deleting a backup never restores a device to a disabled home or revives a revoked device', async () => {
+  const { store } = await newStore();
+  const add = (alias) => store.addAccount({ provider: 'claude', alias, credential: { oauth_token: 'fixture' } });
+  const primary = await add('primary');
+  const backup = await add('backup');
+  const issued = [];
+  for (const deviceName of ['active', 'revoked']) {
+    const entry = await store.issueDeviceCredential({ accountId: primary.id, memberLabel: 'member', deviceName });
+    issued.push(entry);
+    await store.failoverDeviceAccount({
+      deviceId: entry.device.id, fromAccountId: primary.id, toAccountId: backup.id, kind: 'expiring',
+    });
+  }
+  await store.revokeDevice(issued[1].device.id);
+  assert.deepEqual(store.accountDeletionPlan(backup.id).devices_rebound.map((row) => row.id), [issued[0].device.id]);
+  store.accountById(primary.id).status = 'disabled';
+  assert.deepEqual(store.accountDeletionPlan(backup.id).devices_revoked.map((row) => row.id), [issued[0].device.id]);
+  await store.deleteAccount(backup.id, { confirmAlias: backup.alias });
+  for (const entry of issued) assert.equal(store.deviceByToken(entry.token), null);
+});

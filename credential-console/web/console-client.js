@@ -699,7 +699,7 @@ const translations = {
   'delete-account-revoked': '将被吊销的设备',
   'delete-account-revoked-hint': '这些设备当前的流量走这个账号。想保留某台设备，请先把它切到其他账号，再回来删除。',
   'delete-account-rebound': '不受影响的设备',
-  'delete-account-rebound-hint': '这些设备的可选账号里有它，但当前用的是别的账号；删除后只把它从可选账号里移除。',
+  'delete-account-rebound-hint': '临时切换到此账号的设备将切回可用的原账号，其他设备保持当前账号。删除的账号会从可选列表移除。',
   'delete-account-failover': '会从这些备用链中移除',
   'delete-account-failover-off': '（链变空，将自动关闭）',
   'delete-account-none': '无',
