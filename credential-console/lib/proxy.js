@@ -1,5 +1,6 @@
 import { isPublicEntrance } from './public-guest.js';
 import { ACCOUNT_RESTRICTED_MESSAGE } from './account-restriction.js';
+import { servingAccountHeaders, servingAccountPlan } from './serving-account.js';
 import http from 'node:http';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
@@ -1209,6 +1210,11 @@ export async function handleClaudeProxy(req, res, {
         upstreamRequestId = typeof requestId === 'string' ? requestId : null;
         res.writeHead(status, {
           ...responseHeaders(upstreamRes.headers),
+          // `account` is reassigned on every failover before the replay, so
+          // this names the account that answered, not the device's home.
+          ...servingAccountHeaders(account, {
+            plan: servingAccountPlan(account, usageSnapshotFor),
+          }),
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         });

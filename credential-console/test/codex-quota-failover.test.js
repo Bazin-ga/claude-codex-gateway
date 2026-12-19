@@ -495,3 +495,53 @@ test('with its guard off, the API-key tail takes whatever model failed over', { 
   assert.equal(response.status, 200);
   assert.equal(seen.at(-1).url, '/v1/responses');
 });
+
+test('the response names the account that served it, after failover, with its plan', { timeout: 20_000 }, async (t) => {
+  const { store, accounts, deviceToken } = await fleet();
+  const plans = { [accounts.home.id]: 'pro', [accounts.backup.id]: 'plus' };
+  const { proxyUrl } = await harness(t, {
+    store,
+    usageSnapshotFor: (id) => (plans[id] ? { plan_type: plans[id], windows: [] } : null),
+  }, async (req, res) => {
+    await readBody(req);
+    if (bearer(req) === 'access-home') return refuse(res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"type":"response.completed"}\n\n');
+  });
+
+  const response = await post(`${proxyUrl}/codex-api/responses`, deviceToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-gateway-account-alias'], 'codex-backup', 'the backup answered, not the home account');
+  assert.equal(response.headers['x-gateway-account-id'], accounts.backup.id);
+  assert.equal(response.headers['x-gateway-account-plan'], 'plus');
+});
+
+test('without failover the home account is named, and an unknown plan is left out', { timeout: 20_000 }, async (t) => {
+  const { store, accounts, deviceToken } = await fleet({ backups: [] });
+  const { proxyUrl } = await harness(t, { store }, async (req, res) => {
+    await readBody(req);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"type":"response.completed"}\n\n');
+  });
+
+  const response = await post(`${proxyUrl}/codex-api/responses`, deviceToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-gateway-account-alias'], 'codex-home');
+  assert.equal(response.headers['x-gateway-account-id'], accounts.home.id);
+  assert.equal(response.headers['x-gateway-account-plan'], undefined);
+  for (const value of Object.values(response.headers)) {
+    assert.ok(!String(value).includes('access-home'), 'no credential is ever echoed back');
+  }
+});
+
+test('an API-key tail reports itself as such and never echoes the key', { timeout: 20_000 }, async (t) => {
+  const { store, accounts, deviceToken } = await fleetWithApiKeyTail({ guard: false });
+  const { proxyUrl } = await harness(t, { store }, apiKeyUpstream([]));
+
+  const response = await post(`${proxyUrl}/codex-api/responses`, deviceToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-gateway-account-alias'], 'codex-api');
+  assert.equal(response.headers['x-gateway-account-id'], accounts.api.id);
+  assert.equal(response.headers['x-gateway-account-plan'], 'api_key');
+  assert.ok(!JSON.stringify(response.headers).includes(API_KEY));
+});

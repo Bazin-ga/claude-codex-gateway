@@ -1,5 +1,6 @@
 import { isPublicEntrance } from './public-guest.js';
 import { ACCOUNT_RESTRICTED_MESSAGE } from './account-restriction.js';
+import { servingAccountHeaders, servingAccountPlan } from './serving-account.js';
 import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
 import http from 'node:http';
@@ -889,6 +890,11 @@ export async function handleCodexProxy(req, res, {
     quotaSignal.observe(account.id, upstreamRes.headers, now());
     res.writeHead(status, {
       ...responseHeaders(upstreamRes.headers),
+      // `account` is reassigned on every failover before the replay is sent,
+      // so this names the account whose answer this is, not the device's home.
+      ...servingAccountHeaders(account, {
+        plan: servingAccountPlan(account, usageSnapshotFor),
+      }),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     });
