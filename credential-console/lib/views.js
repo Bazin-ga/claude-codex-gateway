@@ -10,6 +10,7 @@ import {
   normalizeCodexGuard,
 } from './codex-model-guard.js';
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
+import { codexPlanOf } from './codex-model-policy.js';
 import {
   CLAUDE_RESERVE_MAX_THRESHOLD_PERCENT,
   CLAUDE_RESERVE_MIN_THRESHOLD_PERCENT,
@@ -1373,6 +1374,30 @@ function codexModelGuardNote(account) {
 }
 
 /**
+ * Which models a Codex account serves under the console's model policy, next
+ * to the plan its usage poll reports.
+ *
+ * Shown on every card, not only where a rule applies: "why did my Astra turn
+ * land on another account?" is answered by seeing the rule, and an account
+ * whose plan reads unknown is exactly the one worth noticing — no plan-scoped
+ * rule can apply to it until the poll says what it is.
+ */
+function codexPlanNote(account) {
+  if (account.provider !== 'codex' || isCodexApiKeyAccount(account)) return '';
+  const plan = codexPlanOf(account.usage);
+  const rule = account.codex_model_rule ?? null;
+  const label = plan
+    ? `<span data-i18n="codex-plan">Plan</span> <span data-codex-plan="${escapeHtml(plan)}">${escapeHtml(plan)}</span>`
+    : '<span data-i18n="codex-plan-unknown" data-codex-plan="">Plan unknown</span>';
+  const served = rule
+    ? `<span data-codex-model-rule="${escapeHtml(rule.id)}"><span data-i18n="codex-policy-serves-only">serves only</span> ${escapeHtml(rule.patterns.join(', '))}</span> <span class="muted">(${rule.account_id
+      ? '<span data-i18n="codex-policy-by-account">account rule</span>'
+      : `<span data-i18n="codex-policy-by-plan">rule for plan</span> ${escapeHtml(rule.plan)}`})</span>`
+    : '<span data-i18n="codex-plan-all-models">serves all models</span>';
+  return `<div class="quota-guard muted tiny" data-codex-plan-note>${label} · ${served}</div>`;
+}
+
+/**
  * The switch that stops the gateway spending this account's credits.
  *
  * Says in the help line what it cannot do, because that is the part people
@@ -1730,6 +1755,7 @@ function accountUsageView(account, { showAccount = false } = {}) {
     </div>
     ${message}
     ${quotaMeta ? `<div class="quota-meta">${quotaMeta}</div>` : ''}
+    ${codexPlanNote(account)}
     ${codexModelGuardNote(account)}
     ${claudeReserveNote(account)}
     ${normalizeCodexCreditGuard(account.codex_credit_guard).enabled ? '<div class="quota-guard muted tiny" data-i18n="codex-credit-guard-active">No credits are spent through the gateway once the included quota is used up</div>' : ''}
@@ -6210,6 +6236,114 @@ function blockRuleCard(rule, csrf) {
   </article>`;
 }
 
+function policyChanged(entry) {
+  return entry?.updated_at
+    ? `<span class="muted tiny"><span data-i18n="admin-rule-updated">Last changed</span> ${timeHtml(entry.updated_at)}${entry.updated_by ? ` · ${escapeHtml(entry.updated_by)}` : ''}</span>`
+    : '';
+}
+
+function policyRuleFields(rule, accounts) {
+  const options = accounts.map((account) => {
+    const plan = codexPlanOf(account.usage);
+    return `<option value="${escapeHtml(account.id)}"${rule?.account_id === account.id ? ' selected' : ''}>${escapeHtml(account.alias)}${plan ? ` (${escapeHtml(plan)})` : ''}</option>`;
+  });
+  // A rule left pointing at a deleted account stays visible rather than
+  // silently turning into "any account" on the next save.
+  if (rule?.account_id && !accounts.some((account) => account.id === rule.account_id)) {
+    options.push(`<option value="${escapeHtml(rule.account_id)}" selected>${escapeHtml(rule.account_id)}</option>`);
+  }
+  return `<label><span data-i18n="codex-policy-plan">Plan</span>
+      <input type="text" name="plan" maxlength="32" value="${escapeHtml(rule?.plan ?? '')}" placeholder="plus" spellcheck="false" autocomplete="off">
+    </label>
+    <label><span data-i18n="codex-policy-account">Account</span>
+      <select name="account_id"><option value="" data-i18n="codex-policy-any-account">Any account on that plan</option>${options.join('')}</select>
+    </label>
+    <label class="wide"><span data-i18n="codex-policy-allowed">Models it may serve</span>
+      <input type="text" name="patterns" required maxlength="2600" value="${escapeHtml((rule?.patterns ?? []).join(', '))}" placeholder="*luna*" spellcheck="false" autocomplete="off">
+    </label>
+    <label class="guard-toggle wide"><input type="checkbox" name="enabled" value="1"${rule?.enabled ? ' checked' : ''}><span data-i18n="codex-policy-enabled">Enforce this rule now</span></label>`;
+}
+
+function policyPreferenceFields(preference) {
+  return `<label><span data-i18n="codex-policy-pref-models">Models</span>
+      <input type="text" name="patterns" required maxlength="2600" value="${escapeHtml((preference?.patterns ?? []).join(', '))}" placeholder="*luna*" spellcheck="false" autocomplete="off">
+    </label>
+    <label><span data-i18n="codex-policy-pref-plans">Try these plans first, in order</span>
+      <input type="text" name="plans" required maxlength="300" value="${escapeHtml((preference?.plans ?? []).join(', '))}" placeholder="plus" spellcheck="false" autocomplete="off">
+    </label>
+    <label class="guard-toggle wide"><input type="checkbox" name="enabled" value="1"${preference?.enabled ? ' checked' : ''}><span data-i18n="codex-policy-pref-enabled">Use this preference now</span></label>`;
+}
+
+function policyEntryCard({ entry, action, fields }, csrf) {
+  return `<article class="block-rule${entry.enabled ? '' : ' is-off'}" data-codex-policy-entry="${escapeHtml(entry.id)}">
+    <form method="post" action="${action}" class="block-rule-form">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      <div class="wide">${entry.enabled
+    ? '<span class="block-rule-state on" data-i18n="codex-policy-on">In force</span>'
+    : '<span class="block-rule-state muted" data-i18n="admin-rule-off">Off</span>'}</div>
+      ${fields}
+      <div class="block-rule-actions wide">
+        <button type="submit" data-i18n="admin-rule-save">Save rule</button>
+        ${policyChanged(entry)}
+      </div>
+    </form>
+    <form method="post" action="${action}/delete" class="inline block-rule-actions">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      <button class="danger" type="submit" data-i18n="admin-rule-delete">Delete rule</button>
+    </form>
+  </article>`;
+}
+
+/**
+ * The Codex model policy on the Administration tab: which models each plan
+ * or account may serve, and which plans a model tries first. Off until a rule
+ * is added; the help says so, since "nothing configured" must read as
+ * "everything allowed", not as a broken page.
+ */
+function codexModelPolicySection({ rules, preferences, accounts, csrf }) {
+  const accountRow = (account) => {
+    const plan = codexPlanOf(account.usage);
+    const rule = account.codex_model_rule ?? null;
+    return `<tr><td><strong>${escapeHtml(account.alias)}</strong></td>
+      <td>${plan ? escapeHtml(plan) : '<span class="muted" data-i18n="codex-plan-unknown">Plan unknown</span>'}</td>
+      <td>${rule ? escapeHtml(rule.patterns.join(', ')) : '<span class="muted" data-i18n="codex-plan-all-models">serves all models</span>'}</td></tr>`;
+  };
+  return `<article class="card stack" id="codex-model-policy">
+    <div>
+      <h2 data-i18n="codex-policy-heading">Codex model policy</h2>
+      <p class="muted" data-i18n="codex-policy-intro">Limit which models a Codex account serves, by the plan its usage reading reports, by account, or both. A device's request for a model goes to an account allowed to serve it that still has quota; if none is left, the caller is told why. With no rule in force every account serves every model.</p>
+      <p class="muted tiny" data-i18n="codex-policy-precedence">When several rules fit one account, the most specific wins: a rule naming the account and its plan, then a rule naming the account, then a rule for the plan. So plan plus → *luna* can sit beside one Plus account allowed *luna*, *astra*: that account serves Astra and the other Plus accounts do not. An account whose plan is unknown never matches a plan rule.</p>
+      <p class="muted tiny" data-i18n="admin-block-patterns">Each name matches the whole model id, ignoring case. * stands for any characters: gpt-5.6* covers gpt-5.6-sol and gpt-5.6-luna, while claude-opus-5 matches only claude-opus-5 and not claude-opus-5-5. Separate several names with commas.</p>
+    </div>
+    ${accounts.length ? `<table class="tiny"><thead><tr><th data-i18n="codex-policy-account">Account</th><th data-i18n="codex-policy-plan">Plan</th><th data-i18n="codex-policy-allowed">Models it may serve</th></tr></thead><tbody>${accounts.map(accountRow).join('')}</tbody></table>` : ''}
+    <h3 data-i18n="codex-policy-rules">Rules</h3>
+    ${rules.length
+    ? rules.map((rule) => policyEntryCard({
+      entry: rule,
+      action: `/admin/codex-model-rules/${encodeURIComponent(rule.id)}`,
+      fields: policyRuleFields(rule, accounts),
+    }, csrf)).join('')
+    : '<p class="empty muted" data-i18n="codex-policy-none">No rules: every account serves every model.</p>'}
+    <form method="post" action="/admin/codex-model-rules" class="block-rule-form block-rule">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      ${policyRuleFields({ enabled: true }, accounts)}
+      <div class="block-rule-actions wide"><button type="submit" data-i18n="codex-policy-add-rule">Add model rule</button></div>
+    </form>
+    <h3 data-i18n="codex-policy-preferences">Preferences</h3>
+    <p class="muted tiny" data-i18n="codex-policy-pref-intro">A model named here tries accounts on these plans first, in this order, then the rest. Without one, the device's own account and failover order decide.</p>
+    ${preferences.map((preference) => policyEntryCard({
+    entry: preference,
+    action: `/admin/codex-model-preferences/${encodeURIComponent(preference.id)}`,
+    fields: policyPreferenceFields(preference),
+  }, csrf)).join('')}
+    <form method="post" action="/admin/codex-model-preferences" class="block-rule-form block-rule">
+      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+      ${policyPreferenceFields({ enabled: true })}
+      <div class="block-rule-actions wide"><button type="submit" data-i18n="codex-policy-add-pref">Add preference</button></div>
+    </form>
+  </article>`;
+}
+
 /**
  * The quota reading worth showing next to an account in a chain: the lowest of
  * the windows every request draws on, and whether it is used up.
@@ -6493,6 +6627,8 @@ function expiringQuotaSection({ accounts, devices, settings, csrf, explainer = n
 
 export function adminView({
   blockRules = [],
+  codexModelRules = [],
+  codexModelPreferences = [],
   failoverAccounts = [],
   failoverDevices = [],
   expiringQuota = null,
@@ -6518,6 +6654,12 @@ export function adminView({
     accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf, explainer: expiringExplainer,
   })}
       ${adminUsers ? adminUsersSection({ adminUsers, currentAdmin, csrf }) : ''}
+      ${codexModelPolicySection({
+    rules: codexModelRules,
+    preferences: codexModelPreferences,
+    accounts: failoverAccounts.filter((account) => account.provider === 'codex' && !isCodexApiKeyAccount(account)),
+    csrf,
+  })}
       <article class="card stack">
         <div>
           <h2 data-i18n="admin-block-heading">Blocked models</h2>

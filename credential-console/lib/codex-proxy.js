@@ -42,9 +42,24 @@ import {
   beginFailover,
   codexQuotaRejection,
   codexRateLimitHeaders,
+  deviceFailoverChain,
+  knownExhausted,
   quotaExhaustion,
   sendCachedRefusal,
+  usageExhaustedUntil,
+  usageShowsExhausted,
 } from './account-failover.js';
+import {
+  chooseCodexPolicyAccount,
+  codexModelPolicyActive,
+  codexModelPreferenceFor,
+  codexModelRuleAllows,
+  codexModelRuleFor,
+  codexPlanOf,
+  codexPolicyRefusalBody,
+  codexPolicyRestrictedMessage,
+  logUnknownCodexPlan,
+} from './codex-model-policy.js';
 import { createCodexResponseContentAssembler } from './codex-response-content.js';
 import { codexTurnMetadata, extractCodexPromptCandidate } from './codex-prompt-capture.js';
 import {
@@ -408,6 +423,187 @@ export async function handleCodexProxy(req, res, {
     : null;
   if (failover) account = failover.account;
 
+  // The Codex model policy (see codex-model-policy.js): operator rules that
+  // limit which models an account serves, and preferences for which plans a
+  // model tries first. Decided here, before the cached refusal, the credit
+  // guard and the model gate, because each of those is about the account the
+  // request will actually run on.
+  //
+  // With no rule and no preference switched on — every console until somebody
+  // writes one — nothing below reads the body or moves anything, and the
+  // request takes exactly the path it took before this existed.
+  const policyRules = inferenceRequest && typeof store.codexModelRules === 'function'
+    ? store.codexModelRules()
+    : [];
+  const policyPreferences = inferenceRequest && typeof store.codexModelPreferences === 'function'
+    ? store.codexModelPreferences()
+    : [];
+  const policyOn = codexModelPolicyActive({ rules: policyRules, preferences: policyPreferences });
+  const planFor = (candidate) => {
+    try {
+      return codexPlanOf(mergedUsage(candidate.id));
+    } catch {
+      return null;
+    }
+  };
+  const ruleFor = (candidate) => codexModelRuleFor(policyRules, {
+    accountId: candidate.id,
+    plan: planFor(candidate),
+  });
+  const policyCandidates = [];
+  const addPolicyCandidate = (candidate) => {
+    if (!candidate || candidate.provider !== 'codex') return;
+    if (policyCandidates.some((entry) => entry.id === candidate.id)) return;
+    policyCandidates.push(candidate);
+  };
+  if (policyOn) {
+    // The account it is on now, then its home — where a failover started, and
+    // the account the device was issued for — then the chain as configured.
+    // Within a tier the first usable one wins, so a device already on the
+    // right account stays there and keeps its prompt cache.
+    addPolicyCandidate(account);
+    if (failover) addPolicyCandidate(failover.homeAccount);
+    addPolicyCandidate(store.accountById(device.account_id));
+    if (failover?.enabled) {
+      for (const id of deviceFailoverChain(store, device, failover.homeAccount).backup_account_ids) {
+        addPolicyCandidate(store.accountById(id));
+      }
+    }
+    // A plan-scoped rule cannot apply to an account whose plan nobody has
+    // read; say so once, so an account serving models a rule meant to keep
+    // from it does not go unexplained.
+    if (policyRules.some((rule) => rule.enabled && rule.plan)) {
+      for (const candidate of policyCandidates) {
+        if (!isCodexApiKeyAccount(candidate) && planFor(candidate) === null) {
+          logUnknownCodexPlan(log, candidate, null);
+        }
+      }
+    }
+  }
+  // Routing reads the body only when its answer could change something: an
+  // account the device may land on is limited by a rule, or a preference could
+  // pick between two accounts.
+  const policyRouting = policyOn && (
+    policyCandidates.some((candidate) => ruleFor(candidate) !== null)
+    || (policyPreferences.some((preference) => preference.enabled) && policyCandidates.length > 1)
+  );
+  // The model the routing decided on, kept for the response-stage failover:
+  // a backup it picks must be one this model may run on too.
+  let policyModel = null;
+  let routedPrefix = relayPrefix;
+  if (policyRouting) {
+    routedPrefix ??= await readModelPrefix(req);
+    if (routedPrefix.aborted || res.destroyed) {
+      log('codex_proxy_client_gone_during_model_read', {
+        account_id: account.id,
+        device_id: device.id,
+      });
+      recordRejected(null, 'client_disconnected');
+      return;
+    }
+    // A body that names a second model is refused by the gate below whenever
+    // routing is on, so the model read here is the one that would run.
+    policyModel = routedPrefix.model;
+    const current = account;
+    const usable = (candidate) => {
+      if (candidate.id !== current.id) {
+        if (!['healthy', 'stored'].includes(candidate.status)) return false;
+        if (store.failoverCandidateProblem?.(candidate, device)) return false;
+        // A backup is judged against its own guards here, since the request
+        // will run on it: the same rule the failover path applies.
+        const candidateGuard = normalizeCodexGuard(candidate.codex_guard);
+        if (candidateGuard.enabled) {
+          if (isCodexApiKeyAccount(candidate)) {
+            if (!apiKeyAllowsModel(policyModel, apiKeyModels)) return false;
+          } else if (!codexGuardAllowsModel(policyModel) && guardRestricts(
+            candidateGuard,
+            quotaSignal.weeklyRemainingPercent(candidate.id, usageSnapshotFor(candidate.id)),
+          )) {
+            return false;
+          }
+        }
+      }
+      // Five-hour or weekly window used up, by the poll or a live reading, or
+      // refused by the upstream and not yet reset.
+      return !knownExhausted(candidate.id, {
+        exhaustion,
+        snapshot: mergedUsage(candidate.id),
+        exhaustedBy: usageShowsExhausted,
+        now: now(),
+      });
+    };
+    const preference = codexModelPreferenceFor(policyPreferences, policyModel);
+    const choice = chooseCodexPolicyAccount({
+      candidates: policyCandidates,
+      model: policyModel,
+      planFor,
+      ruleFor,
+      preference,
+      usable,
+    });
+    const currentRule = ruleFor(current);
+    if (choice.account && choice.account.id !== current.id) {
+      log('codex_proxy_policy_route', {
+        device_id: device.id,
+        from_account_id: current.id,
+        to_account_id: choice.account.id,
+        model: policyModel,
+        from_plan: planFor(current),
+        to_plan: planFor(choice.account),
+        rule_id: currentRule?.id ?? null,
+        preference_id: preference?.id ?? null,
+      });
+      // Per request, not a move of the device: `accountWide: false` keeps
+      // recordMove from repointing it, so the next request is routed afresh.
+      failover?.moveTo(choice.account, { accountWide: false });
+      // A cached refusal belongs to the account that collected it.
+      if (failover) failover.refusal = null;
+      account = choice.account;
+    } else if (!choice.account && !codexModelRuleAllows(currentRule, policyModel)) {
+      // Nothing with quota can take it, and the account the device is on must
+      // not. An account that may serve the model but is out of quota is left
+      // to the paths below (cached refusal, credits, the upstream's own 429),
+      // exactly as before; only a request the policy keeps off this account
+      // is refused here.
+      let resetsAtMs = null;
+      for (const candidate of choice.eligible) {
+        const until = exhaustion.exhausted(candidate.id, now())?.until
+          ?? usageExhaustedUntil(mergedUsage(candidate.id), now());
+        if (Number.isFinite(until) && (resetsAtMs === null || until < resetsAtMs)) resetsAtMs = until;
+      }
+      log('codex_proxy_policy_refused', {
+        account_id: current.id,
+        device_id: device.id,
+        model: policyModel,
+        plan: planFor(current),
+        rule_id: currentRule.id,
+        eligible_account_ids: choice.eligible.map((candidate) => candidate.id),
+      });
+      recordRejected(429, 'model_policy_no_account', {
+        model: policyModel,
+        requestBytes: routedPrefix.bytes,
+      });
+      refuseAfterDraining(req, res, () => {
+        sendJson(res, 429, codexPolicyRefusalBody({
+          model: policyModel,
+          alias: current.alias,
+          rule: currentRule,
+          eligibleCount: choice.eligible.length,
+          resetsAtMs,
+        }), {
+          Connection: 'close',
+          ...(Number.isFinite(resetsAtMs)
+            ? { 'Retry-After': String(Math.max(1, Math.ceil((resetsAtMs - now()) / 1000))) }
+            : {}),
+        });
+      }, { limitBytes: MAX_REQUEST_BYTES });
+      return;
+    }
+  }
+  // The rule over the account the request runs on, if any. The gate then holds
+  // the whole body to that rule's models, as it does for a biting guard.
+  const policyRule = policyRouting ? ruleFor(account) : null;
+
   // The account was refused for quota and has not reset, and no backup can
   // take the request: answer with that refusal now — the same body and headers
   // chatgpt.com sent, so the CLI shows its usual "try again at" — instead of
@@ -486,22 +682,40 @@ export async function handleCodexProxy(req, res, {
       guardBiting = true;
     }
   }
-  const gated = guardBiting || anyModelBlockRuleEnabled(blockRules);
+  const restricted = guardBiting || policyRule !== null;
+  // With the policy routing this request the whole body is checked even on an
+  // unrestricted account: a failover can still hand it to a restricted backup
+  // on the model its head named, and only a body the gate has vouched for to
+  // the end — one `model`, parseable throughout — may be trusted to mean that
+  // model.
+  const gated = restricted || policyRouting || anyModelBlockRuleEnabled(blockRules);
+  const guardAllows = guardBiting
+    ? (guardAlwaysOn ? (model) => apiKeyAllowsModel(model, apiKeyModels) : codexGuardAllowsModel)
+    : null;
   const judge = createModelJudge({
     rules: blockRules,
-    guardAllows: guardBiting
-      ? (guardAlwaysOn ? (model) => apiKeyAllowsModel(model, apiKeyModels) : codexGuardAllowsModel)
+    guardAllows: restricted
+      ? (model) => (!guardAllows || guardAllows(model)) && codexModelRuleAllows(policyRule, model)
       : null,
   });
   // A block rule speaks for itself. Anything else the gate refuses — a model
   // outside the guard, or a body it cannot vouch for — is the guard's refusal
   // when the guard is biting, since that is the rule the caller ran into.
-  const refusalOutcome = (refusal) => (refusal.code === 'model_blocked' || !guardBiting
+  const refusalOutcome = (refusal) => (refusal.code === 'model_blocked' || !restricted
     ? 'model_blocked'
     : 'model_restricted');
   const refusalBody = (refusal) => {
     if (refusal.code === 'model_blocked') {
       return errorBody('permission_error', modelBlockMessage(refusal.rule, refusal.model));
+    }
+    if (!restricted) return errorBody('permission_error', MODEL_POLICY_UNCHECKABLE_MESSAGE);
+    // Whichever of the two refused this model is the one worth naming; the
+    // policy first, since it holds whatever the quota does next.
+    if (policyRule && !codexModelRuleAllows(policyRule, refusal.model)) {
+      return errorBody('permission_error', codexPolicyRestrictedMessage(refusal.model, {
+        alias: account.alias,
+        rule: policyRule,
+      }));
     }
     if (!guardBiting) return errorBody('permission_error', MODEL_POLICY_UNCHECKABLE_MESSAGE);
     if (guardAlwaysOn) return errorBody('permission_error', apiKeyGuardMessage(apiKeyModels));
@@ -523,9 +737,10 @@ export async function handleCodexProxy(req, res, {
       stage,
       remaining_percent: guardRemainingPercent,
       threshold_percent: guardBiting ? guard.threshold_percent : null,
+      policy_rule_id: policyRule?.id ?? null,
     });
   };
-  let gatePrefix = relayPrefix;
+  let gatePrefix = routedPrefix;
   if (gated) {
     gatePrefix ??= await readModelPrefix(req);
     if (gatePrefix.aborted || res.destroyed) {
@@ -540,7 +755,7 @@ export async function handleCodexProxy(req, res, {
     // read so far has to be something it can vouch for, or a body naming an
     // allowed model first and a refused one second would pass here and run the
     // second upstream.
-    const refusal = modelHeadRefusal(gatePrefix, judge, { requireModel: guardBiting });
+    const refusal = modelHeadRefusal(gatePrefix, judge, { requireModel: restricted });
     if (refusal) {
       // The model the upstream would have run, which is the last one named,
       // not the first — that is the one worth recording.
@@ -1029,6 +1244,9 @@ export async function handleCodexProxy(req, res, {
         && !apiKeyAllowsModel(requestMetadata.snapshot()?.model ?? null, apiKeyModels)) {
         continue;
       }
+      // Nor does a backup take a model its policy rule refuses: a failover
+      // never hands an account what the policy keeps from it.
+      if (policyRouting && !codexModelRuleAllows(ruleFor(backup), policyModel)) continue;
       try {
         const backupCredential = await readCredential(backup);
         if (backupCredential.expiresAtMs > now()) return { backup, credential: backupCredential };

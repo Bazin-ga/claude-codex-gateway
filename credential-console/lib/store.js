@@ -52,6 +52,14 @@ import {
   parseModelBlockRuleInput,
 } from './model-block-rules.js';
 import {
+  CODEX_MODEL_POLICY_MAX_PREFERENCES,
+  CODEX_MODEL_POLICY_MAX_RULES,
+  normalizeCodexModelPreferences,
+  normalizeCodexModelRules,
+  parseCodexModelPreferenceInput,
+  parseCodexModelRuleInput,
+} from './codex-model-policy.js';
+import {
   GUEST_BUDGET_MAX_MICRO_USD,
   GUEST_KEY_MAX_ACTIVE,
   GUEST_KEY_MAX_NOTE,
@@ -1753,6 +1761,15 @@ export class CredentialStore {
    * checked. Read on every gated request, so it returns what is stored rather
    * than a copy built for editing.
    */
+  /** The Codex model policy's rules and preferences (codex-model-policy.js). */
+  codexModelRules() {
+    return normalizeCodexModelRules(this.state.codex_model_rules);
+  }
+
+  codexModelPreferences() {
+    return normalizeCodexModelPreferences(this.state.codex_model_preferences);
+  }
+
   modelBlockRules() {
     return normalizeModelBlockRules(this.state.model_block_rules);
   }
@@ -2179,6 +2196,99 @@ export class CredentialStore {
         rule_id: id,
         previous_enabled: previous.enabled,
         previous_patterns: previous.patterns,
+        actor: auditActor(actor),
+      });
+      await this.persist();
+    });
+  }
+
+  /**
+   * Add, change or remove a Codex model rule or preference. Audited like a
+   * block rule: these decide which account a turn may run on, and "why did my
+   * request stop working" has to be answerable from the log.
+   */
+  async saveCodexModelRule(id, { plan, accountId, patterns, enabled, actor = null }) {
+    return this.#savePolicyEntry({
+      key: 'codex_model_rules',
+      id,
+      max: CODEX_MODEL_POLICY_MAX_RULES,
+      what: 'model rule',
+      normalize: normalizeCodexModelRules,
+      parse: () => parseCodexModelRuleInput({ plan, accountId, patterns, enabled }, {
+        accountExists: (candidate) => this.accountById(candidate)?.provider === 'codex',
+      }),
+      summary: (entry) => ({ plan: entry.plan, account_id: entry.account_id, patterns: entry.patterns }),
+      actor,
+    });
+  }
+
+  async deleteCodexModelRule(id, { actor = null } = {}) {
+    return this.#deletePolicyEntry({
+      key: 'codex_model_rules', id, what: 'model rule', normalize: normalizeCodexModelRules, actor,
+    });
+  }
+
+  async saveCodexModelPreference(id, { patterns, plans, enabled, actor = null }) {
+    return this.#savePolicyEntry({
+      key: 'codex_model_preferences',
+      id,
+      max: CODEX_MODEL_POLICY_MAX_PREFERENCES,
+      what: 'model preference',
+      normalize: normalizeCodexModelPreferences,
+      parse: () => parseCodexModelPreferenceInput({ patterns, plans, enabled }),
+      summary: (entry) => ({ patterns: entry.patterns, plans: entry.plans }),
+      actor,
+    });
+  }
+
+  async deleteCodexModelPreference(id, { actor = null } = {}) {
+    return this.#deletePolicyEntry({
+      key: 'codex_model_preferences', id, what: 'model preference', normalize: normalizeCodexModelPreferences, actor,
+    });
+  }
+
+  // `id` null adds an entry; otherwise the entry with that id is replaced.
+  async #savePolicyEntry({ key, id, max, what, normalize, parse, summary, actor }) {
+    return this.serialized(async () => {
+      const entry = parse();
+      const entries = normalize(this.state[key]);
+      const event = `codex_${what.replace(' ', '_')}`;
+      const at = nowIso();
+      if (id === null) {
+        if (entries.length >= max) throw new Error(`the console holds at most ${max} Codex ${what}s`);
+        const stored = { id: randomToken(12), ...entry, created_at: at, updated_at: at, updated_by: auditActor(actor) };
+        this.state[key] = [...entries, stored];
+        this.audit(`${event}_added`, { id: stored.id, enabled: stored.enabled, ...summary(stored), actor: stored.updated_by });
+        await this.persist();
+        return stored;
+      }
+      const index = entries.findIndex((candidate) => candidate.id === id);
+      if (index < 0) throw new Error(`${what} not found`);
+      const previous = entries[index];
+      entries[index] = { ...previous, ...entry, updated_at: at, updated_by: auditActor(actor) };
+      this.state[key] = entries;
+      this.audit(`${event}_updated`, {
+        id,
+        enabled: entry.enabled,
+        ...summary(entries[index]),
+        previous_enabled: previous.enabled,
+        previous: summary(previous),
+        actor: entries[index].updated_by,
+      });
+      await this.persist();
+      return entries[index];
+    });
+  }
+
+  async #deletePolicyEntry({ key, id, what, normalize, actor }) {
+    return this.serialized(async () => {
+      const entries = normalize(this.state[key]);
+      const previous = entries.find((candidate) => candidate.id === id);
+      if (!previous) throw new Error(`${what} not found`);
+      this.state[key] = entries.filter((candidate) => candidate.id !== id);
+      this.audit(`codex_${what.replace(' ', '_')}_deleted`, {
+        id,
+        previous_enabled: previous.enabled,
         actor: auditActor(actor),
       });
       await this.persist();

@@ -79,18 +79,19 @@ export function normalizeModelBlockRules(value) {
 }
 
 /**
- * Validate what a form submitted. Unlike the normalizer this refuses rather
- * than drops: quietly discarding a mistyped pattern would leave somebody
- * believing a model is blocked when it is not.
+ * A submitted list of model patterns — separated by commas or whitespace —
+ * validated and de-duplicated, or an error naming the first bad one. Shared by
+ * every setting that names models by pattern, so a pattern means the same
+ * thing in a block rule as anywhere else on the console.
  */
-export function parseModelBlockRuleInput({ patterns, messageZh, messageEn, enabled }) {
+export function parseModelPatternList(patterns, { what = 'a rule' } = {}) {
   const list = String(patterns ?? '')
     .split(/[\s,，]+/)
     .map((pattern) => pattern.trim())
     .filter(Boolean);
-  if (!list.length) throw new Error('a block rule needs at least one model pattern');
+  if (!list.length) throw new Error(`${what} needs at least one model pattern`);
   if (list.length > MODEL_BLOCK_MAX_PATTERNS) {
-    throw new Error(`a block rule holds at most ${MODEL_BLOCK_MAX_PATTERNS} patterns`);
+    throw new Error(`${what} holds at most ${MODEL_BLOCK_MAX_PATTERNS} patterns`);
   }
   for (const pattern of list) {
     if (!usablePattern(pattern)) {
@@ -100,12 +101,29 @@ export function parseModelBlockRuleInput({ patterns, messageZh, messageEn, enabl
       );
     }
   }
+  return [...new Set(list)];
+}
+
+/** A stored pattern list, with anything unusable dropped. */
+export function normalizeModelPatternList(value) {
+  return Array.isArray(value)
+    ? [...new Set(value.filter(usablePattern))].slice(0, MODEL_BLOCK_MAX_PATTERNS)
+    : [];
+}
+
+/**
+ * Validate what a form submitted. Unlike the normalizer this refuses rather
+ * than drops: quietly discarding a mistyped pattern would leave somebody
+ * believing a model is blocked when it is not.
+ */
+export function parseModelBlockRuleInput({ patterns, messageZh, messageEn, enabled }) {
+  const list = parseModelPatternList(patterns, { what: 'a block rule' });
   const zh = normalizedMessage(messageZh);
   const en = normalizedMessage(messageEn);
   if (!zh && !en) throw new Error('a block rule needs a message in at least one language');
   return {
     enabled: enabled === true,
-    patterns: [...new Set(list)],
+    patterns: list,
     message_zh: zh,
     message_en: en,
   };
