@@ -1104,3 +1104,20 @@ test('a chain switched off is not inherited', async () => {
 
   assert.deepEqual(deviceFailoverChain(store, device, accounts.spare), { enabled: false, backup_account_ids: [] });
 });
+
+test('the response names the Claude account that served it after failover', { timeout: 20_000 }, async (t) => {
+  const { store, accounts, deviceToken } = await fleet();
+  const { proxyUrl } = await harness(t, { store }, async (req, res) => {
+    await readBody(req);
+    if (bearer(req) === 'token-home') return refuse(res);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const response = await post(`${proxyUrl}/claude/v1/messages`, deviceToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-gateway-account-alias'], 'claude-backup');
+  assert.equal(response.headers['x-gateway-account-id'], accounts.backup.id);
+  assert.equal(response.headers['x-gateway-account-plan'], undefined, 'the Claude usage poll reports no plan');
+  assert.ok(!JSON.stringify(response.headers).includes('token-backup'));
+});
