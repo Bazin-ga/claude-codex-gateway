@@ -68,6 +68,7 @@ import { CLIENT_CONFIG_VERSION } from './lib/client-config-version.js';
 import { buildOnboardingGuideUrl, buildOnboardingMarkdown } from './lib/onboarding.js';
 import { UsageMonitor, fetchCodexUsage, freshestGeminiUsage } from './lib/usage.js';
 import { modelBlockRuleFor } from './lib/model-block-rules.js';
+import { codexModelRuleFor, codexPlanOf } from './lib/codex-model-policy.js';
 import {
   CODEX_RESET_QUOTA_CEILING,
   CodexResetError,
@@ -1212,6 +1213,11 @@ export async function createCredentialConsole(options = {}) {
         usage: account.provider === 'claude'
           ? claudeQuotaSignal.merge(account.id, polledUsage)
           : codexQuotaSignal.merge(account.id, polledUsage),
+        // The model-policy rule that governs this account right now, so the
+        // card says which models it serves and why.
+        codex_model_rule: account.provider === 'codex' && !isCodexApiKeyAccount(account)
+          ? codexModelRuleFor(store.codexModelRules(), { accountId: account.id, plan: codexPlanOf(polledUsage) })
+          : null,
         // Which of the listed models the gateway's block rules refuse, so the
         // card does not offer a model no request can reach.
         gemini_blocked_models: account.provider === 'gemini'
@@ -2175,6 +2181,8 @@ export async function createCredentialConsole(options = {}) {
       if (!session) return;
       sendHtml(res, 200, adminView({
         blockRules: store.modelBlockRules(),
+        codexModelRules: store.codexModelRules(),
+        codexModelPreferences: store.codexModelPreferences(),
         failoverAccounts: (await accountsWithExternalStatus())
           .filter((account) => ['claude', 'codex'].includes(account.provider)),
         failoverDevices: store.publicDevices()
@@ -2457,6 +2465,56 @@ export async function createCredentialConsole(options = {}) {
         redirect(res, '/admin');
       } catch (error) {
         redirect(res, `/admin?error=${encodeURIComponent(error.message)}`);
+      }
+      return;
+    }
+
+    // The Codex model policy: rules and preferences. Edited like the block
+    // rules — every logged-in member may, and the store audits who did.
+    const policyRuleParams = routeMatch(path, '/admin/codex-model-rules/:id');
+    const policyRuleDeleteParams = routeMatch(path, '/admin/codex-model-rules/:id/delete');
+    const policyPreferenceParams = routeMatch(path, '/admin/codex-model-preferences/:id');
+    const policyPreferenceDeleteParams = routeMatch(path, '/admin/codex-model-preferences/:id/delete');
+    if (req.method === 'POST' && (path === '/admin/codex-model-rules' || policyRuleParams || policyRuleDeleteParams
+      || path === '/admin/codex-model-preferences' || policyPreferenceParams || policyPreferenceDeleteParams)) {
+      const session = requireSession(req, res);
+      if (!session) return;
+      const form = await readForm(req).catch(() => ({}));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused', 'Invalid CSRF token.', { error: true, openMode }));
+        return;
+      }
+      const actor = actorFor(session);
+      // An unchecked checkbox is absent from the submission, not false.
+      const enabled = form.enabled === '1';
+      try {
+        if (policyRuleDeleteParams) {
+          await store.deleteCodexModelRule(policyRuleDeleteParams.id, { actor });
+          log('codex_model_rule_deleted', { id: policyRuleDeleteParams.id, actor });
+        } else if (policyPreferenceDeleteParams) {
+          await store.deleteCodexModelPreference(policyPreferenceDeleteParams.id, { actor });
+          log('codex_model_preference_deleted', { id: policyPreferenceDeleteParams.id, actor });
+        } else if (path === '/admin/codex-model-rules' || policyRuleParams) {
+          const rule = await store.saveCodexModelRule(policyRuleParams?.id ?? null, {
+            plan: form.plan,
+            accountId: form.account_id,
+            patterns: form.patterns,
+            enabled,
+            actor,
+          });
+          log('codex_model_rule_saved', { id: rule.id, enabled: rule.enabled, actor });
+        } else {
+          const preference = await store.saveCodexModelPreference(policyPreferenceParams?.id ?? null, {
+            patterns: form.patterns,
+            plans: form.plans,
+            enabled,
+            actor,
+          });
+          log('codex_model_preference_saved', { id: preference.id, enabled: preference.enabled, actor });
+        }
+        redirect(res, '/admin#codex-model-policy');
+      } catch (error) {
+        redirect(res, `/admin?error=${encodeURIComponent(error.message)}#codex-model-policy`);
       }
       return;
     }
