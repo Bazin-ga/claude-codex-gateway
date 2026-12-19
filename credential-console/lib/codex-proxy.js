@@ -42,9 +42,23 @@ import {
   beginFailover,
   codexQuotaRejection,
   codexRateLimitHeaders,
+  deviceFailoverChain,
+  knownExhausted,
   quotaExhaustion,
   sendCachedRefusal,
+  usageExhaustedUntil,
+  usageShowsExhausted,
 } from './account-failover.js';
+import {
+  chooseCodexPlanAccount,
+  codexPlanAllowsModel,
+  codexPlanKnown,
+  codexPlanOf,
+  codexPlanRefusalBody,
+  codexPlanRestricted,
+  codexPlanRestrictedMessage,
+  logUnknownCodexPlan,
+} from './codex-plan-routing.js';
 import { createCodexResponseContentAssembler } from './codex-response-content.js';
 import { codexTurnMetadata, extractCodexPromptCandidate } from './codex-prompt-capture.js';
 import {
@@ -408,6 +422,154 @@ export async function handleCodexProxy(req, res, {
     : null;
   if (failover) account = failover.account;
 
+  // Plan-aware routing (see codex-plan-routing.js): a Plus account serves Luna
+  // only and is the first choice for it; everything else goes to a non-Plus
+  // account. Decided here, before the cached refusal, the credit guard and the
+  // model gate, because each of those is about the account the request will
+  // actually run on.
+  //
+  // The body is only read when the pool has a Plus account in it. A device
+  // whose accounts are all Pro, or whose plans nobody has read yet, takes
+  // exactly the path it took before this existed.
+  const planFor = (candidate) => {
+    try {
+      return codexPlanOf(mergedUsage(candidate.id));
+    } catch {
+      return null;
+    }
+  };
+  const planCandidates = [];
+  const addPlanCandidate = (candidate) => {
+    if (!candidate || candidate.provider !== 'codex') return;
+    if (planCandidates.some((entry) => entry.id === candidate.id)) return;
+    planCandidates.push(candidate);
+  };
+  if (inferenceRequest) {
+    // The account it is on now, then its home — where a failover started, and
+    // the account the device was issued for — then the chain as configured.
+    // Within a tier the first usable one wins, so a device already on the
+    // right account stays there and keeps its prompt cache.
+    addPlanCandidate(account);
+    if (failover) addPlanCandidate(failover.homeAccount);
+    addPlanCandidate(store.accountById(device.account_id));
+    if (failover?.enabled) {
+      for (const id of deviceFailoverChain(store, device, failover.homeAccount).backup_account_ids) {
+        addPlanCandidate(store.accountById(id));
+      }
+    }
+    for (const candidate of planCandidates) {
+      const plan = planFor(candidate);
+      if (!codexPlanKnown(plan) && !isCodexApiKeyAccount(candidate)) {
+        logUnknownCodexPlan(log, candidate, plan);
+      }
+    }
+  }
+  const planRouting = planCandidates.some((candidate) => codexPlanRestricted(planFor(candidate)));
+  // The model the routing decided on, kept for the response-stage failover:
+  // a backup it picks must be one this model may run on too.
+  let planModel = null;
+  let routedPrefix = relayPrefix;
+  if (planRouting) {
+    routedPrefix ??= await readModelPrefix(req);
+    if (routedPrefix.aborted || res.destroyed) {
+      log('codex_proxy_client_gone_during_model_read', {
+        account_id: account.id,
+        device_id: device.id,
+      });
+      recordRejected(null, 'client_disconnected');
+      return;
+    }
+    // The first model named. A body that names a second one is refused by the
+    // gate below whenever it lands on a Plus account, so a Luna head cannot
+    // smuggle a large model onto one.
+    planModel = routedPrefix.model;
+    const current = account;
+    const usable = (candidate) => {
+      if (candidate.id !== current.id) {
+        if (!['healthy', 'stored'].includes(candidate.status)) return false;
+        if (store.failoverCandidateProblem?.(candidate, device)) return false;
+        // A backup is judged against its own guards here, since the request
+        // will run on it: the same rule the failover path applies.
+        const candidateGuard = normalizeCodexGuard(candidate.codex_guard);
+        if (candidateGuard.enabled) {
+          if (isCodexApiKeyAccount(candidate)) {
+            if (!apiKeyAllowsModel(planModel, apiKeyModels)) return false;
+          } else if (!codexGuardAllowsModel(planModel) && guardRestricts(
+            candidateGuard,
+            quotaSignal.weeklyRemainingPercent(candidate.id, usageSnapshotFor(candidate.id)),
+          )) {
+            return false;
+          }
+        }
+      }
+      // Five-hour or weekly window used up, by the poll or a live reading, or
+      // refused by the upstream and not yet reset.
+      return !knownExhausted(candidate.id, {
+        exhaustion,
+        snapshot: mergedUsage(candidate.id),
+        exhaustedBy: usageShowsExhausted,
+        now: now(),
+      });
+    };
+    const choice = chooseCodexPlanAccount({
+      candidates: planCandidates,
+      model: planModel,
+      planFor,
+      usable,
+    });
+    if (choice.account && choice.account.id !== current.id) {
+      log('codex_proxy_plan_route', {
+        device_id: device.id,
+        from_account_id: current.id,
+        to_account_id: choice.account.id,
+        model: planModel,
+        from_plan: planFor(current),
+        to_plan: planFor(choice.account),
+      });
+      // Per request, not a move of the device: `accountWide: false` keeps
+      // recordMove from repointing it, so the next request is routed afresh.
+      failover?.moveTo(choice.account, { accountWide: false });
+      // A cached refusal belongs to the account that collected it.
+      if (failover) failover.refusal = null;
+      account = choice.account;
+    } else if (!choice.account && !codexPlanAllowsModel(planFor(current), planModel)) {
+      // Nothing with quota can take it, and the account the device is on must
+      // not. An account that may serve the model but is out of quota is left
+      // to the paths below (cached refusal, credits, the upstream's own 429),
+      // exactly as before; only a request that would otherwise have gone to a
+      // Plus account is refused here.
+      let resetsAtMs = null;
+      for (const candidate of choice.eligible) {
+        const until = exhaustion.exhausted(candidate.id, now())?.until
+          ?? usageExhaustedUntil(mergedUsage(candidate.id), now());
+        if (Number.isFinite(until) && (resetsAtMs === null || until < resetsAtMs)) resetsAtMs = until;
+      }
+      log('codex_proxy_plan_refused', {
+        account_id: current.id,
+        device_id: device.id,
+        model: planModel,
+        plan: planFor(current),
+        eligible_account_ids: choice.eligible.map((candidate) => candidate.id),
+      });
+      recordRejected(429, 'plan_no_eligible_account', {
+        model: planModel,
+        requestBytes: routedPrefix.bytes,
+      });
+      refuseAfterDraining(req, res, () => {
+        sendJson(res, 429, codexPlanRefusalBody({ model: planModel, resetsAtMs }), {
+          Connection: 'close',
+          ...(Number.isFinite(resetsAtMs)
+            ? { 'Retry-After': String(Math.max(1, Math.ceil((resetsAtMs - now()) / 1000))) }
+            : {}),
+        });
+      }, { limitBytes: MAX_REQUEST_BYTES });
+      return;
+    }
+  }
+  // Whether the request runs on a Plus account. The gate then holds the whole
+  // body to Luna, as it does for a biting low-quota guard.
+  const planRestricted = planRouting && codexPlanRestricted(planFor(account));
+
   // The account was refused for quota and has not reset, and no backup can
   // take the request: answer with that refusal now — the same body and headers
   // chatgpt.com sent, so the CLI shows its usual "try again at" — instead of
@@ -486,24 +648,30 @@ export async function handleCodexProxy(req, res, {
       guardBiting = true;
     }
   }
-  const gated = guardBiting || anyModelBlockRuleEnabled(blockRules);
+  const lunaOnly = guardBiting || planRestricted;
+  // With a Plus account anywhere in the pool the whole body is checked even on
+  // a Pro account: a failover can still hand it to a Plus backup on the model
+  // its head named, and only a body the gate has vouched for to the end — one
+  // `model`, parseable throughout — may be trusted to mean that model.
+  const gated = lunaOnly || planRouting || anyModelBlockRuleEnabled(blockRules);
   const judge = createModelJudge({
     rules: blockRules,
     guardAllows: guardBiting
       ? (guardAlwaysOn ? (model) => apiKeyAllowsModel(model, apiKeyModels) : codexGuardAllowsModel)
-      : null,
+      : planRestricted ? codexGuardAllowsModel : null,
   });
   // A block rule speaks for itself. Anything else the gate refuses — a model
   // outside the guard, or a body it cannot vouch for — is the guard's refusal
   // when the guard is biting, since that is the rule the caller ran into.
-  const refusalOutcome = (refusal) => (refusal.code === 'model_blocked' || !guardBiting
+  const refusalOutcome = (refusal) => (refusal.code === 'model_blocked' || !lunaOnly
     ? 'model_blocked'
     : 'model_restricted');
   const refusalBody = (refusal) => {
     if (refusal.code === 'model_blocked') {
       return errorBody('permission_error', modelBlockMessage(refusal.rule, refusal.model));
     }
-    if (!guardBiting) return errorBody('permission_error', MODEL_POLICY_UNCHECKABLE_MESSAGE);
+    if (!lunaOnly) return errorBody('permission_error', MODEL_POLICY_UNCHECKABLE_MESSAGE);
+    if (!guardBiting) return errorBody('permission_error', codexPlanRestrictedMessage(refusal.model));
     if (guardAlwaysOn) return errorBody('permission_error', apiKeyGuardMessage(apiKeyModels));
     return errorBody(
       'permission_error',
@@ -523,9 +691,10 @@ export async function handleCodexProxy(req, res, {
       stage,
       remaining_percent: guardRemainingPercent,
       threshold_percent: guardBiting ? guard.threshold_percent : null,
+      plan_restricted: planRestricted,
     });
   };
-  let gatePrefix = relayPrefix;
+  let gatePrefix = routedPrefix;
   if (gated) {
     gatePrefix ??= await readModelPrefix(req);
     if (gatePrefix.aborted || res.destroyed) {
@@ -540,7 +709,7 @@ export async function handleCodexProxy(req, res, {
     // read so far has to be something it can vouch for, or a body naming an
     // allowed model first and a refused one second would pass here and run the
     // second upstream.
-    const refusal = modelHeadRefusal(gatePrefix, judge, { requireModel: guardBiting });
+    const refusal = modelHeadRefusal(gatePrefix, judge, { requireModel: lunaOnly });
     if (refusal) {
       // The model the upstream would have run, which is the last one named,
       // not the first — that is the one worth recording.
@@ -1029,6 +1198,9 @@ export async function handleCodexProxy(req, res, {
         && !apiKeyAllowsModel(requestMetadata.snapshot()?.model ?? null, apiKeyModels)) {
         continue;
       }
+      // Nor does a backup take a model its plan does not serve: a Plus account
+      // is never handed a large model by a failover either.
+      if (planRouting && !codexPlanAllowsModel(planFor(backup), planModel)) continue;
       try {
         const backupCredential = await readCredential(backup);
         if (backupCredential.expiresAtMs > now()) return { backup, credential: backupCredential };

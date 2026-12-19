@@ -10,6 +10,7 @@ import {
   normalizeCodexGuard,
 } from './codex-model-guard.js';
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
+import { codexPlanOf, codexPlanRestricted } from './codex-plan-routing.js';
 import {
   CLAUDE_RESERVE_MAX_THRESHOLD_PERCENT,
   CLAUDE_RESERVE_MIN_THRESHOLD_PERCENT,
@@ -1373,6 +1374,26 @@ function codexModelGuardNote(account) {
 }
 
 /**
+ * Which models a Codex account serves, from the plan its usage poll reports.
+ *
+ * Shown on every card rather than only when it restricts anything: "why did
+ * my Astra turn land on another account?" is answered by seeing the plan, and
+ * an account whose plan reads unknown is exactly the one worth noticing — it
+ * serves everything until the poll says otherwise.
+ */
+function codexPlanNote(account) {
+  if (account.provider !== 'codex' || isCodexApiKeyAccount(account)) return '';
+  const plan = codexPlanOf(account.usage);
+  const served = codexPlanRestricted(plan)
+    ? `<span data-i18n="codex-plan-luna-only">serves only ${escapeHtml(CODEX_GUARD_MODEL_KEYWORD)} models</span>`
+    : '<span data-i18n="codex-plan-all-models">serves all models</span>';
+  const label = plan
+    ? `<span data-i18n="codex-plan">Plan</span> <span data-codex-plan="${escapeHtml(plan)}">${escapeHtml(plan)}</span>`
+    : '<span data-i18n="codex-plan-unknown" data-codex-plan="">Plan unknown</span>';
+  return `<div class="quota-guard muted tiny" data-codex-plan-note>${label} · ${served}</div>`;
+}
+
+/**
  * The switch that stops the gateway spending this account's credits.
  *
  * Says in the help line what it cannot do, because that is the part people
@@ -1730,6 +1751,7 @@ function accountUsageView(account, { showAccount = false } = {}) {
     </div>
     ${message}
     ${quotaMeta ? `<div class="quota-meta">${quotaMeta}</div>` : ''}
+    ${codexPlanNote(account)}
     ${codexModelGuardNote(account)}
     ${claudeReserveNote(account)}
     ${normalizeCodexCreditGuard(account.codex_credit_guard).enabled ? '<div class="quota-guard muted tiny" data-i18n="codex-credit-guard-active">No credits are spent through the gateway once the included quota is used up</div>' : ''}
