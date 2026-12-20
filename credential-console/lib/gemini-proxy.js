@@ -16,7 +16,7 @@ import {
   sourceIp,
   unavailableUsage,
 } from './proxy.js';
-import { modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
+import { MODEL_REFUSAL_STATUS, modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
 import {
   GEMINI_UPSTREAM_BASE_URL,
   fetchGeminiModels,
@@ -86,6 +86,7 @@ const GOOGLE_STATUS = {
   429: 'RESOURCE_EXHAUSTED',
   502: 'UNAVAILABLE',
   503: 'UNAVAILABLE',
+  529: 'UNAVAILABLE',
 };
 
 function sendGoogleError(res, status, message, headers = {}) {
@@ -511,8 +512,8 @@ export async function handleGeminiProxy(req, res, {
     const rule = blockedBy(modelId);
     if (!rule) return false;
     log('gemini_proxy_model_blocked', { account_id: account.id, device_id: device.id, model: modelId, rule_id: rule.id });
-    record({ statusCode: 403, outcome: 'model_blocked', model: modelId, ...extra });
-    sendGoogleError(res, 403, modelBlockMessage(rule, modelId));
+    record({ statusCode: MODEL_REFUSAL_STATUS, outcome: 'model_blocked', model: modelId, ...extra });
+    sendGoogleError(res, MODEL_REFUSAL_STATUS, modelBlockMessage(rule, modelId));
     return true;
   };
   const streaming = route.kind === 'streamGenerateContent';

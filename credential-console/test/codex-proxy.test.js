@@ -861,16 +861,16 @@ test('below the threshold a large model is refused before anything is spent', as
     input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
   }));
 
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   const body = await response.json();
-  assert.equal(body.error.type, 'permission_error');
+  assert.equal(body.error.type, 'overloaded_error');
   assert.match(body.error.message, /luna/, 'the refusal names the model family that still works');
   assert.match(body.error.message, /3%/, 'and the reading the decision rested on');
   assert.equal(upstreamCalls, 0, 'a refused request never reaches chatgpt.com');
 
   const row = await waitFor(() => metrics.rows[0]);
   assert.equal(row.outcome, 'model_restricted');
-  assert.equal(row.statusCode, 403);
+  assert.equal(row.statusCode, 529);
   assert.equal(row.model, 'gpt-5.6-sol', 'the blocked model is recorded, not null');
 });
 
@@ -969,7 +969,7 @@ test('a fresh response header outranks an hour-old snapshot', async (t) => {
   });
 
   const response = await post(proxyUrl, JSON.stringify({ model: 'gpt-5.6-sol', stream: true, input: [] }));
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   await response.json();
   assert.equal(upstreamCalls, 0);
 });
@@ -1079,7 +1079,7 @@ test('a second model key in the head is refused, not decided by the first', asyn
   const { proxyUrl, upstream } = await guardedHarness(t, { metrics });
 
   const response = await post(proxyUrl, '{"model":"gpt-5.6-luna","input":[],"model":"gpt-5.6-sol"}');
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.match((await response.json()).error.message, /luna/);
   assert.equal(upstream.calls, 0, 'nothing reached chatgpt.com');
 
@@ -1088,7 +1088,7 @@ test('a second model key in the head is refused, not decided by the first', asyn
   assert.equal(row.model, 'gpt-5.6-sol', 'recorded as the model that would have run');
 });
 
-test('a guard refusal lets the CLI finish its upload, so the 403 is read instead of a reset', async (t) => {
+test('a guard refusal lets the CLI finish its upload, so the 529 is read instead of a reset', async (t) => {
   const metrics = sink();
   const { proxyUrl, upstream } = await guardedHarness(t, { metrics });
   const body = JSON.stringify({
@@ -1102,7 +1102,7 @@ test('a guard refusal lets the CLI finish its upload, so the 403 is read instead
   }, body);
 
   assert.equal(result.closedEarly, false, `the gateway waited for the whole body (error: ${result.error})`);
-  assert.equal(result.status, 403);
+  assert.equal(result.status, 529);
   assert.match(JSON.parse(result.body).error.message, /luna/);
   assert.equal(upstream.calls, 0, 'nothing reached chatgpt.com');
   const row = await waitFor(() => metrics.rows[0]);
@@ -1114,7 +1114,7 @@ test('syntax only a laxer parser accepts is refused rather than trusted', async 
   // Python's json accepts NaN; this scanner does not, and must not wave through
   // whatever follows a construct it cannot read.
   const response = await post(proxyUrl, '{"model":"gpt-5.6-luna","x":NaN,"model":"gpt-5.6-sol"}');
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   await response.json();
   assert.equal(upstream.calls, 0);
 });
@@ -1129,7 +1129,7 @@ test('a second model key in a later chunk stops the upload before it completes',
     '}',
   ]);
 
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.match(response.body, /luna/);
   // The upstream may have seen the head, but it must never have held a body it
   // could run: an incomplete body is the whole point of withholding the chunk.
@@ -1138,7 +1138,7 @@ test('a second model key in a later chunk stops the upload before it completes',
 
   const row = await waitFor(() => metrics.rows[0]);
   assert.equal(row.outcome, 'model_restricted');
-  assert.equal(row.statusCode, 403);
+  assert.equal(row.statusCode, 529);
   assert.equal(row.model, 'gpt-5.6-sol');
 });
 
@@ -1190,7 +1190,7 @@ test('a later `"model": null` is caught by the key count alone', async (t) => {
     ',"model":null',
     '}',
   ]);
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(upstream.completeBodies, []);
 });
@@ -1202,7 +1202,7 @@ test('later syntax this parser cannot follow is refused, not forwarded', async (
     'NaN,"model":"gpt-5.6-sol"',
     '}',
   ]);
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(upstream.completeBodies, []);
 });
@@ -1251,9 +1251,9 @@ test('a blocked model is refused with the rule\'s own message, before anything i
   const { proxyUrl, upstream } = await blockHarness(t, { metrics });
 
   const response = await post(proxyUrl, JSON.stringify({ model: 'gpt-5.6-sol', input: [] }));
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   const body = await response.json();
-  assert.equal(body.error.type, 'permission_error');
+  assert.equal(body.error.type, 'overloaded_error');
   assert.match(body.error.message, /建议使用 GPT 6 下的模型/, 'the Chinese message is shown');
   assert.match(body.error.message, /Use a GPT 6 model instead/, 'and the English one');
   assert.match(body.error.message, /gpt-5\.6-sol/, 'naming the model that was refused');
@@ -1261,7 +1261,7 @@ test('a blocked model is refused with the rule\'s own message, before anything i
 
   const row = await waitFor(() => metrics.rows[0]);
   assert.equal(row.outcome, 'model_blocked');
-  assert.equal(row.statusCode, 403);
+  assert.equal(row.statusCode, 529);
   assert.equal(row.model, 'gpt-5.6-sol');
 });
 
@@ -1290,7 +1290,7 @@ test('a rule that is switched off blocks nothing', async (t) => {
 test('the model catalog is not gated by block rules', async (t) => {
   const { proxyUrl } = await blockHarness(t);
   const response = await getModels(proxyUrl);
-  assert.notEqual(response.status, 403);
+  assert.notEqual(response.status, 529);
   await response.text();
 });
 
@@ -1304,7 +1304,7 @@ test('a blocked model named a second time later in the body is still stopped', a
     '}',
   ]);
 
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(upstream.completeBodies, [], 'the upstream never received a complete body');
   const row = await waitFor(() => metrics.rows[0]);
@@ -1324,7 +1324,7 @@ test('a blocked model that only turns up past the head is stopped by the tail', 
     '}',
   ]);
 
-  assert.equal(response.status, 403);
+  assert.equal(response.status, 529);
   assert.match(response.body, /GPT 6/);
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(upstream.completeBodies, []);
@@ -1346,12 +1346,19 @@ test('a biting low-quota guard and a block rule each give their own refusal', as
   // Blocked outright and outside the guard: the rule says what to use instead,
   // which is the useful answer whatever the quota does next.
   const blocked = await post(proxyUrl, JSON.stringify({ model: 'gpt-5.6-sol', input: [] }));
-  assert.equal(blocked.status, 403);
-  assert.match((await blocked.json()).error.message, /GPT 6/);
+  // 529, not 403: a model refusal must not read as the device being refused.
+  assert.equal(blocked.status, 529);
+  const blockedError = (await blocked.json()).error;
+  assert.match(blockedError.message, /GPT 6/);
+  assert.equal(blockedError.type, 'overloaded_error');
+  assert.equal(blockedError.code, 'model_blocked');
   // Not blocked, but outside the guard: the guard's refusal.
   const guarded = await post(proxyUrl, JSON.stringify({ model: 'gpt-6-sol', input: [] }));
-  assert.equal(guarded.status, 403);
-  assert.match((await guarded.json()).error.message, /3%/);
+  assert.equal(guarded.status, 529);
+  const guardedError = (await guarded.json()).error;
+  assert.match(guardedError.message, /3%/);
+  assert.equal(guardedError.type, 'overloaded_error');
+  assert.equal(guardedError.code, 'model_restricted');
   // Neither: through.
   const allowed = await post(proxyUrl, JSON.stringify({ model: 'gpt-6-luna', input: [] }));
   assert.equal(allowed.status, 200);

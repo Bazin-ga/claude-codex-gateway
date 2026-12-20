@@ -4,7 +4,7 @@ import { sendJson } from './http.js';
 import { accountUsableByDevice } from './account-restriction.js';
 import { enqueueMetricSafely, log, unavailableUsage } from './proxy.js';
 import { readModelPrefix } from './model-gate.js';
-import { modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
+import { MODEL_REFUSAL_STATUS, modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
 import { geminiUpstreamHeaders, isTermsOfServiceBan, refreshHubVersion } from './gemini-oauth.js';
 import { geminiUsageSnapshot, resolveGeminiModel, wrapGeminiRequest } from './gemini-proxy.js';
 
@@ -473,7 +473,7 @@ export function createAnthropicStream({ model, namer, signatures = null }) {
   };
 }
 
-const ERROR_TYPES = { 400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 413: 'request_too_large', 429: 'rate_limit_error', 503: 'overloaded_error' };
+const ERROR_TYPES = { 400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 413: 'request_too_large', 429: 'rate_limit_error', 503: 'overloaded_error', 529: 'overloaded_error' };
 
 function sendAnthropicError(res, status, message, headers = {}) {
   sendJson(res, status, { type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message } }, headers);
@@ -622,8 +622,8 @@ export function createGeminiBridge({
     }
     const blocked = typeof store.modelBlockRules === 'function' ? modelBlockRuleFor(store.modelBlockRules(), geminiModelId(requested)) : null;
     if (blocked) {
-      record({ statusCode: 403, outcome: 'model_blocked', requestBytes: raw.length });
-      sendAnthropicError(res, 403, modelBlockMessage(blocked, requested), { 'x-should-retry': 'false' });
+      record({ statusCode: MODEL_REFUSAL_STATUS, outcome: 'model_blocked', requestBytes: raw.length });
+      sendAnthropicError(res, MODEL_REFUSAL_STATUS, modelBlockMessage(blocked, requested), { 'x-should-retry': 'false' });
       return;
     }
 
@@ -649,8 +649,8 @@ export function createGeminiBridge({
       ? modelBlockRuleFor(store.modelBlockRules(), model)
       : null;
     if (blockedTier) {
-      record({ statusCode: 403, outcome: 'model_blocked', requestBytes: raw.length });
-      sendAnthropicError(res, 403, modelBlockMessage(blockedTier, model), { 'x-should-retry': 'false' });
+      record({ statusCode: MODEL_REFUSAL_STATUS, outcome: 'model_blocked', requestBytes: raw.length });
+      sendAnthropicError(res, MODEL_REFUSAL_STATUS, modelBlockMessage(blockedTier, model), { 'x-should-retry': 'false' });
       return;
     }
     await refreshHubVersion({ fetchImpl });

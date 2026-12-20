@@ -16,7 +16,7 @@ import {
   sourceIp,
   unavailableUsage,
 } from './proxy.js';
-import { modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
+import { MODEL_REFUSAL_STATUS, modelBlockMessage, modelBlockRuleFor } from './model-block-rules.js';
 import { bedrockModelAllowed } from './bedrock-models.js';
 import { createBedrockEventStreamUsageParser } from './bedrock-event-stream.js';
 import { createCodexUsageParser, parseCodexUsage } from './codex-usage.js';
@@ -331,8 +331,8 @@ export async function handleBedrockProxy(req, res, {
         model: modelId,
         rule_id: blockRule.id,
       });
-      record({ statusCode: 403, outcome: 'model_blocked', model: modelId, stream, requestBytes });
-      sendJson(res, 403, errorBody(modelBlockMessage(blockRule, modelId)));
+      record({ statusCode: MODEL_REFUSAL_STATUS, outcome: 'model_blocked', model: modelId, stream, requestBytes });
+      sendJson(res, MODEL_REFUSAL_STATUS, errorBody(modelBlockMessage(blockRule, modelId)));
       return true;
     }
     return false;
