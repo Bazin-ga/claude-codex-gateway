@@ -1718,7 +1718,6 @@ function accountBlockControl(device, selection, accounts, csrf) {
   const blocked = accounts.filter((account) => deviceBlocksAccount(device, account.id));
   const candidates = accounts.filter((account) => account.provider === provider
     && account.id !== selection.selectedAccountId
-    && account.id !== selection.originalAccountId
     && (accountCanReceiveDevice(account) || selection.allowedAccountIds.includes(account.id))
     && !deviceBlocksAccount(device, account.id));
   if (blocked.length === 0 && candidates.length === 0) return '';

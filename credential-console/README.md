@@ -680,7 +680,7 @@ new selection. A request already in flight keeps the account it resolved at its 
 An operator can also block an account for one device (`blocked_account_ids`, set from its row).
 Blocking removes the account from that device's allowlist and keeps quota failover and
 expiring-quota moves from choosing it, even when nothing else is left; a console switch to it is
-refused until it is unblocked. The account in use and the original account cannot be blocked.
+refused until it is unblocked. The account in use cannot be blocked; blocking the original one makes the account in use the original.
 Older releases ignore the field, so rolling back lifts the block without breaking the row.
 
 Device rows written before this feature have neither `allowed_account_ids` nor

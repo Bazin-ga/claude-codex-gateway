@@ -85,10 +85,10 @@ test('failover passes over a blocked account, for that device only, even as the 
   await f.block('gm');
   const exhaustion = new QuotaExhaustion();
   const until = Date.now() + 3600_000;
-  exhaustion.mark(f.ids.home, until);
+  exhaustion.mark(f.ids.home, { until });
   assert.equal(failover(f, exhaustion).account.id, f.ids.spare);
   assert.equal(failover(f, exhaustion, f.other.device.id).account.id, f.ids.gm);
-  exhaustion.mark(f.ids.spare, until);
+  exhaustion.mark(f.ids.spare, { until });
   const last = failover(f, exhaustion);
   assert.equal(last.account.id, f.ids.home);
   assert.equal(last.nextBackup(), null);
@@ -127,15 +127,35 @@ test('a move recorded by a request that began before the block cannot lead back 
   assert.equal(f.row().selected_account_id, f.ids.home);
 });
 
-test('the account in use, the original account and unknown accounts cannot be blocked', async (t) => {
+test('the account in use and unknown accounts cannot be blocked', async (t) => {
   const f = await fixture(t);
   await f.choose('gm');
   await assert.rejects(f.block('gm'), /switch the device/);
-  await assert.rejects(f.block('home'), /issued on/);
   await assert.rejects(f.store.setDeviceAccountBlocked({
     deviceId: f.deviceId, accountId: 'nope', blocked: true,
   }), /account not found/);
   assert.equal(f.row().blocked_account_ids, undefined);
+});
+
+test('a device can be held to a single account by blocking every other one, its original included', async (t) => {
+  const f = await fixture(t);
+  await f.store.setAccountFailover(f.ids.spare, { enabled: true, backupAccountIds: [f.ids.home, f.ids.gm] });
+  await f.choose('spare');
+  await f.block('gm');
+  await f.block('home');
+  assert.equal(f.row().account_id, f.ids.spare);
+  assert.deepEqual(f.row().allowed_account_ids, [f.ids.spare]);
+  const exhaustion = new QuotaExhaustion();
+  exhaustion.mark(f.ids.spare, { until: Date.now() + 3600_000 });
+  const only = failover(f, exhaustion);
+  assert.equal(only.account.id, f.ids.spare);
+  assert.equal(only.nextBackup(), null);
+  await assert.rejects(f.store.switchDeviceAccount({
+    deviceId: f.deviceId, selectedAccountId: f.ids.home, actorDeviceId: f.deviceId,
+  }), { code: 'ACCOUNT_NOT_ALLOWED' });
+  assert.equal(f.row(f.other.device.id).account_id, f.ids.home);
+  const reopened = await new CredentialStore(f.home).init();
+  assert.equal(reopened.resolveDeviceAccount(f.deviceId).account.id, f.ids.spare);
 });
 
 test('a failed write leaves the device as it was', async (t) => {
@@ -146,6 +166,12 @@ test('a failed write leaves the device as it was', async (t) => {
   const persist = f.store.persist;
   f.store.persist = async () => { throw new Error('disk full'); };
   await assert.rejects(f.block('gm'), /disk full/);
+  assert.deepEqual(f.row(), before);
+  f.store.persist = persist;
+  await f.choose('gm');
+  Object.assign(before, structuredClone(f.row()));
+  f.store.persist = async () => { throw new Error('disk full'); };
+  await assert.rejects(f.block('home'), /disk full/);
   f.store.persist = persist;
   assert.deepEqual(f.row(), before);
 });

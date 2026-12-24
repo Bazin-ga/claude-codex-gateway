@@ -496,6 +496,7 @@ export class CredentialStore {
       accountFailover: device.account_failover ? { ...device.account_failover } : null,
       accountChosenAt: device.account_chosen_at,
       blockedAccountIds: device.blocked_account_ids,
+      originalAccountId: device.account_id,
       audit: [...this.state.audit],
     };
   }
@@ -509,6 +510,7 @@ export class CredentialStore {
     else delete device.account_failover;
     if (before.accountChosenAt === undefined) delete device.account_chosen_at;
     else device.account_chosen_at = before.accountChosenAt;
+    device.account_id = before.originalAccountId;
     if (before.blockedAccountIds === undefined) delete device.blocked_account_ids;
     else device.blocked_account_ids = before.blockedAccountIds;
     this.state.audit = before.audit;
@@ -879,15 +881,15 @@ export class CredentialStore {
         if (policy.selectedAccountId === accountId) {
           throw storeError('switch the device to another account before blocking this one', 'DEVICE_CONFIGURATION_INVALID');
         }
-        if (device.account_id === accountId) {
-          throw storeError('the account a device was issued on cannot be blocked', 'DEVICE_CONFIGURATION_INVALID');
-        }
       }
       if (deviceBlocksAccount(device, accountId) === (blocked === true)) return { changed: false };
       const before = this.#captureDeviceAccountFields(device);
       const others = (device.blocked_account_ids ?? []).filter((id) => id !== accountId);
       if (blocked === true) {
         device.blocked_account_ids = [...others, accountId];
+        // A policy must contain the account its device was issued on, so that
+        // moves to where the device is now, as it does when an account is deleted.
+        if (device.account_id === accountId) device.account_id = policy.selectedAccountId;
         if (!policy.legacy) {
           device.allowed_account_ids = policy.allowedAccountIds.filter((id) => id !== accountId);
         }
