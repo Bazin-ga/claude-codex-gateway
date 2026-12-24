@@ -524,6 +524,12 @@ export function usageShowsModelExhausted(snapshot, family, now = Date.now()) {
   });
 }
 
+/** Whether an operator has barred this device from this account. */
+export function deviceBlocksAccount(device, accountId) {
+  return Array.isArray(device?.blocked_account_ids)
+    && device.blocked_account_ids.includes(accountId);
+}
+
 /**
  * The account a device should fail over to, or null when no backup is usable.
  *
@@ -650,7 +656,7 @@ export function beginFailover({
   exhaustion = quotaExhaustion,
   usageSnapshotFor = () => null,
   exhaustedBy = usageShowsExhausted,
-  acceptCandidate = () => true,
+  acceptCandidate: callerAccepts = () => true,
   // The Claude model family the request is for, when the gateway has read it
   // already; see claudeModelFamily.
   family = null,
@@ -665,8 +671,13 @@ export function beginFailover({
   logPrefix,
   now = Date.now,
 }) {
+  // An account blocked for this device is never a backup for it, whatever the
+  // home account's chain says and however few other backups are left.
+  const acceptCandidate = (candidate) => !deviceBlocksAccount(device, candidate.id)
+    && callerAccepts(candidate);
   const marker = device.account_failover;
   const markerHome = marker && marker.account_id === account.id
+    && !deviceBlocksAccount(device, marker.home_account_id)
     ? store.accountById(marker.home_account_id)
     : null;
   const homeAccount = markerHome?.provider === account.provider ? markerHome : account;
@@ -745,6 +756,7 @@ export function beginFailover({
       ? store.accountById(marker.from_account_id)
       : null;
     if (previous?.provider === account.provider
+      && !deviceBlocksAccount(device, previous.id)
       && ['healthy', 'stored'].includes(previous.status)
       && !isExhausted(previous.id)
       && !store.failoverCandidateProblem?.(previous)) {
