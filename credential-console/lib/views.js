@@ -9,7 +9,7 @@ import {
   normalizeCodexGuard,
 } from './codex-model-guard.js';
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
-import { FAILOVER_MAX_BACKUPS, normalizeAccountFailover } from './account-failover.js';
+import { FAILOVER_MAX_BACKUPS, deviceBlocksAccount, normalizeAccountFailover } from './account-failover.js';
 import { expiringQuotaStatus, isExpiringMove, normalizeExpiringQuota } from './expiring-quota.js';
 import { PAGE_CONTENT_END, PAGE_CONTENT_START, escapeHtml } from './http.js';
 import { MODEL_BLOCK_MAX_MESSAGE_CHARS } from './model-block-rules.js';
@@ -1678,6 +1678,7 @@ function accountSwitchControl(device, selection, accounts, csrf) {
   const destinations = providerAccounts.filter((account) => (
     account.provider === deviceProvider
     && accountCanReceiveDevice(account)
+    && !deviceBlocksAccount(device, account.id)
   ));
   if (providerAccounts.length === 0) {
     return `<div class="muted tiny">No ${escapeHtml(providerLabel(deviceProvider))} accounts are registered.</div>`;
@@ -1702,6 +1703,33 @@ function accountSwitchControl(device, selection, accounts, csrf) {
     <button type="submit" data-i18n="switch-account">Switch account</button>
     <span class="tiny account-switch-status" data-account-switch-status role="status" aria-live="polite"></span>
   </form>`;
+}
+
+/** Accounts this one device may never use, not even as a failover backup. */
+function accountBlockControl(device, selection, accounts, csrf) {
+  if (device.revoked_at || selection.invalid) return '';
+  const provider = accountForId(accounts, selection.selectedAccountId)?.provider;
+  const form = (op, label, i18n, body) => `<form method="post" action="/devices/${encodeURIComponent(device.id)}/blocked-accounts" class="inline">
+    <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+    <input type="hidden" name="op" value="${op}">
+    ${body}
+    <button type="submit" class="secondary tiny" data-i18n="${i18n}">${label}</button>
+  </form>`;
+  const blocked = accounts.filter((account) => deviceBlocksAccount(device, account.id));
+  const candidates = accounts.filter((account) => account.provider === provider
+    && account.id !== selection.selectedAccountId
+    && account.id !== selection.originalAccountId
+    && (accountCanReceiveDevice(account) || selection.allowedAccountIds.includes(account.id))
+    && !deviceBlocksAccount(device, account.id));
+  if (blocked.length === 0 && candidates.length === 0) return '';
+  return `<details class="account-block"${blocked.length ? ' open' : ''}>
+    <summary class="tiny" data-i18n="blocked-accounts">Blocked accounts</summary>
+    ${blocked.map((account) => `<div class="tiny">${escapeHtml(account.alias)} ${form('unblock', 'Unblock', 'unblock-account',
+    `<input type="hidden" name="account_id" value="${escapeHtml(account.id)}">`)}</div>`).join('')}
+    ${candidates.length ? form('block', 'Block', 'block-account',
+    `<select name="account_id" required aria-label="Account to block for ${escapeHtml(device.name)}">${candidates.map((account) => (
+      `<option value="${escapeHtml(account.id)}">${escapeHtml(account.alias)}</option>`)).join('')}</select>`) : ''}
+  </details>`;
 }
 
 /**
@@ -1765,6 +1793,7 @@ function consoleCredentialRow(device, accounts, csrf, groupNames = []) {
       ${deviceFailoverNote(device, accounts)}
       ${deviceGroupControl(device, groupNames, csrf)}
       ${accountSwitchControl(device, selection, accounts, csrf)}
+      ${accountBlockControl(device, selection, accounts, csrf)}
       ${device.revoked_at
       ? `<span class="muted tiny">${timeHtml(device.revoked_at)}</span>`
       : `<form method="post" action="/devices/${encodeURIComponent(device.id)}/revoke">

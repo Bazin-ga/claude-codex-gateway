@@ -20,7 +20,11 @@ import {
 import { credentialSwitchBlock, externalAccountStatus } from './external-account-status.js';
 import { normalizeCodexGuard, parseCodexGuardInput } from './codex-model-guard.js';
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
-import { FAILOVER_MAX_BACKUPS, normalizeAccountFailover } from './account-failover.js';
+import {
+  FAILOVER_MAX_BACKUPS,
+  normalizeAccountFailover,
+  deviceBlocksAccount,
+} from './account-failover.js';
 import { normalizeExpiringQuota, parseExpiringQuotaInput } from './expiring-quota.js';
 import { CODEX_API_KEY_AUTH, isCodexApiKeyAccount } from './codex-api-key.js';
 import { normalizeRelay, RELAY_MAX_ALLOWED_MODELS, relayBaseUrl, relayModelName } from './relay.js';
@@ -491,6 +495,7 @@ export class CredentialStore {
       selectedAccountId: device.selected_account_id,
       accountFailover: device.account_failover ? { ...device.account_failover } : null,
       accountChosenAt: device.account_chosen_at,
+      blockedAccountIds: device.blocked_account_ids,
       audit: [...this.state.audit],
     };
   }
@@ -504,6 +509,8 @@ export class CredentialStore {
     else delete device.account_failover;
     if (before.accountChosenAt === undefined) delete device.account_chosen_at;
     else device.account_chosen_at = before.accountChosenAt;
+    if (before.blockedAccountIds === undefined) delete device.blocked_account_ids;
+    else device.blocked_account_ids = before.blockedAccountIds;
     this.state.audit = before.audit;
   }
 
@@ -780,6 +787,12 @@ export class CredentialStore {
           this.#assertSwitchableAccount(account);
           await this.#assertSwitchableCredentialHealth(account);
         }
+        if (deviceBlocksAccount(device, selectedAccountId)) {
+          throw storeError(
+            'target account is blocked for this device; unblock it first',
+            'ACCOUNT_NOT_ALLOWED',
+          );
+        }
         const policy = this.#deviceAccountPolicy(device);
         // Refuse before touching the row, not after. Appending another provider
         // to this device's allowlist makes it mixed, and the mutation below
@@ -841,6 +854,73 @@ export class CredentialStore {
         }
         throw error;
       }
+    });
+  }
+
+  /**
+   * Bar one device from one account, or lift that. Barring takes the account
+   * out of the device's allowlist and keeps failover from putting it back;
+   * nothing else about the device, and no other device, changes.
+   *
+   * The account the device is on has to be left first: picking a replacement
+   * is the operator's call, not a side effect of this one.
+   */
+  async setDeviceAccountBlocked({ deviceId, accountId, blocked, actor = null }) {
+    return this.serialized(async () => {
+      const device = this.#deviceRecord(deviceId);
+      this.#assertDeviceMutable(device);
+      const account = this.accountById(accountId);
+      if (!account) throw storeError('account not found', 'DEVICE_CONFIGURATION_INVALID');
+      const policy = this.#deviceAccountPolicy(device);
+      if (blocked === true) {
+        if (account.provider !== this.accountById(policy.selectedAccountId)?.provider) {
+          throw storeError('device is configured for a different provider', 'DEVICE_CONFIGURATION_INVALID');
+        }
+        if (policy.selectedAccountId === accountId) {
+          throw storeError('switch the device to another account before blocking this one', 'DEVICE_CONFIGURATION_INVALID');
+        }
+        if (device.account_id === accountId) {
+          throw storeError('the account a device was issued on cannot be blocked', 'DEVICE_CONFIGURATION_INVALID');
+        }
+      }
+      if (deviceBlocksAccount(device, accountId) === (blocked === true)) return { changed: false };
+      const before = this.#captureDeviceAccountFields(device);
+      const others = (device.blocked_account_ids ?? []).filter((id) => id !== accountId);
+      if (blocked === true) {
+        device.blocked_account_ids = [...others, accountId];
+        if (!policy.legacy) {
+          device.allowed_account_ids = policy.allowedAccountIds.filter((id) => id !== accountId);
+        }
+        // Never a way back to it either: with its home blocked, the device
+        // simply lives where it is now.
+        const marker = device.account_failover;
+        if (marker?.home_account_id === accountId) {
+          delete device.account_failover;
+        } else if (marker) {
+          const { from_account_id: from, ...rest } = marker;
+          device.account_failover = {
+            ...rest,
+            ...(from && from !== accountId ? { from_account_id: from } : {}),
+            allowed_added: (marker.allowed_added ?? []).filter((id) => id !== accountId),
+          };
+        }
+      } else if (others.length > 0) {
+        device.blocked_account_ids = others;
+      } else {
+        delete device.blocked_account_ids;
+      }
+      this.audit(blocked === true ? 'device_account_blocked' : 'device_account_unblocked', {
+        ...this.#auditActor({ actor }),
+        device_id: device.id,
+        account_id: accountId,
+      });
+      try {
+        await this.persist();
+      } catch (error) {
+        this.#restoreDeviceAccountFields(device, before);
+        throw error;
+      }
+      return { changed: true };
     });
   }
 
@@ -1097,6 +1177,11 @@ export class CredentialStore {
               deleted_account_id: id,
               actor: actorLabel,
             });
+          }
+          if (deviceBlocksAccount(device, id)) {
+            const blocked = device.blocked_account_ids.filter((accountId) => accountId !== id);
+            if (blocked.length > 0) device.blocked_account_ids = blocked;
+            else delete device.blocked_account_ids;
           }
           const hasAllowed = Object.hasOwn(device, 'allowed_account_ids');
           const hasSelected = Object.hasOwn(device, 'selected_account_id');
@@ -1396,6 +1481,8 @@ export class CredentialStore {
       if (device.revoked_at) return { outcome: 'revoked' };
       const policy = this.#deviceAccountPolicy(device);
       if (policy.selectedAccountId !== fromAccountId) return { outcome: 'moved_elsewhere' };
+      // A request already in flight can pick its backup just before the block lands.
+      if (deviceBlocksAccount(device, toAccountId)) return { outcome: 'blocked' };
       const from = this.accountById(fromAccountId);
       const target = this.accountById(toAccountId);
       this.#assertSwitchableAccount(target);
@@ -2247,6 +2334,12 @@ export class CredentialStore {
           this.pendingDeviceAccountFields.set(device.id, before);
           try {
             this.#assertDeviceMutable(device);
+            if (deviceBlocksAccount(device, selectedAccountId)) {
+              throw storeError(
+                'target account is blocked for this device; unblock it first',
+                'ACCOUNT_NOT_ALLOWED',
+              );
+            }
             const policy = this.#deviceAccountPolicy(device);
             if (policy.selectedAccountId === selectedAccountId) {
               // Already there. Filtering by member can catch devices spread over

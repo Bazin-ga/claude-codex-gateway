@@ -677,6 +677,12 @@ changes the immutable original `account_id`, reissues the device token, re-encry
 credential, or touches another row sharing the same machine handle. The next request resolves the
 new selection. A request already in flight keeps the account it resolved at its start.
 
+An operator can also block an account for one device (`blocked_account_ids`, set from its row).
+Blocking removes the account from that device's allowlist and keeps quota failover and
+expiring-quota moves from choosing it, even when nothing else is left; a console switch to it is
+refused until it is unblocked. The account in use and the original account cannot be blocked.
+Older releases ignore the field, so rolling back lifts the block without breaking the row.
+
 Device rows written before this feature have neither `allowed_account_ids` nor
 `selected_account_id` and continue to use their original account without being rewritten. Once
 either policy field exists, malformed or inconsistent policy is surfaced as an error rather than

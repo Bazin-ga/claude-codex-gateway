@@ -20,6 +20,7 @@ import {
   sendText,
   readBody,
 } from './lib/http.js';
+import { deviceBlocksAccount } from './lib/account-failover.js';
 import { CredentialStore, MACHINE_ID_PATTERN } from './lib/store.js';
 import { acquireHomeLock } from './lib/home-lock.js';
 import { handleClaudeProxy } from './lib/proxy.js';
@@ -3351,6 +3352,7 @@ export async function createCredentialConsole(options = {}) {
               status: account.status,
               active_devices: account.active_devices,
             }));
+          const switched = store.publicDevices().find((device) => device.id === summary.device_id);
           const accountById = new Map(accountOptions.map((account) => [account.id, account]));
           const allowedAccounts = summary.allowed_account_ids
             .map((id) => accountById.get(id))
@@ -3366,7 +3368,9 @@ export async function createCredentialConsole(options = {}) {
               status: summary.account.status,
             },
             allowed_accounts: allowedAccounts,
-            account_options: accountOptions.map(({ id, alias, status }) => ({ id, alias, status })),
+            account_options: accountOptions
+              .filter(({ id }) => !deviceBlocksAccount(switched, id))
+              .map(({ id, alias, status }) => ({ id, alias, status })),
             account_device_counts: accountOptions
               .map(({ id, active_devices }) => ({ id, active_devices })),
           });
@@ -3388,6 +3392,35 @@ export async function createCredentialConsole(options = {}) {
         } else {
           redirect(res, `/?error=${encodeURIComponent(error.message)}`);
         }
+      }
+      return;
+    }
+
+    const blockAccountParams = routeMatch(path, '/devices/:id/blocked-accounts');
+    if (req.method === 'POST' && blockAccountParams) {
+      const session = requireSession(req, res);
+      if (!session) return;
+      const form = await readForm(req).catch(() => ({}));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused', 'Invalid CSRF token.', { error: true, openMode }));
+        return;
+      }
+      try {
+        if (!['block', 'unblock'].includes(form.op)) throw new Error('unknown change');
+        const actor = session.admin_identity ?? 'anonymous';
+        const accountId = String(form.account_id ?? '');
+        const { changed } = await store.setDeviceAccountBlocked({
+          deviceId: blockAccountParams.id,
+          accountId,
+          blocked: form.op === 'block',
+          actor,
+        });
+        log('device_account_block_set', {
+          device_id: blockAccountParams.id, account_id: accountId, op: form.op, changed, actor,
+        });
+        redirect(res, '/');
+      } catch (error) {
+        redirect(res, `/?error=${encodeURIComponent(error.message)}`);
       }
       return;
     }
