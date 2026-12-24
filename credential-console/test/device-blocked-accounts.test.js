@@ -21,7 +21,8 @@ const REFUSAL = {
 
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), 'device-block-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  // The device's move is persisted after the answer is sent, so a write can still be landing.
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const store = await new CredentialStore(home, { allowKeyInit: true }).init();
   const ids = {};
   for (const name of ['home', 'gm', 'spare']) {
@@ -108,6 +109,22 @@ test('blocking the home a moved device would return to leaves it where it is', a
   assert.equal(f.row().account_failover, undefined);
   assert.equal(failover(f, new QuotaExhaustion()).account.id, f.ids.spare);
   assert.deepEqual(f.row().allowed_account_ids, [f.ids.home, f.ids.spare]);
+});
+
+test('a move recorded by a request that began before the block cannot lead back to the account', async (t) => {
+  const f = await fixture(t);
+  await f.choose('gm');
+  await f.store.failoverDeviceAccount({
+    deviceId: f.deviceId, homeAccountId: f.ids.gm, fromAccountId: f.ids.gm, toAccountId: f.ids.spare,
+  });
+  await f.block('gm');
+  await f.store.failoverDeviceAccount({
+    deviceId: f.deviceId, homeAccountId: f.ids.gm, fromAccountId: f.ids.spare, toAccountId: f.ids.home,
+  });
+  assert.equal(f.row().account_failover.home_account_id, f.ids.gm);
+  assert.equal(failover(f, new QuotaExhaustion()).account.id, f.ids.home);
+  await f.store.failbackDeviceAccount({ deviceId: f.deviceId });
+  assert.equal(f.row().selected_account_id, f.ids.home);
 });
 
 test('the account in use, the original account and unknown accounts cannot be blocked', async (t) => {

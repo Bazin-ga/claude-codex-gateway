@@ -677,6 +677,7 @@ export function beginFailover({
     && callerAccepts(candidate);
   const marker = device.account_failover;
   const markerHome = marker && marker.account_id === account.id
+    && !deviceBlocksAccount(device, marker.home_account_id)
     ? store.accountById(marker.home_account_id)
     : null;
   const homeAccount = markerHome?.provider === account.provider ? markerHome : account;
@@ -755,6 +756,7 @@ export function beginFailover({
       ? store.accountById(marker.from_account_id)
       : null;
     if (previous?.provider === account.provider
+      && !deviceBlocksAccount(device, previous.id)
       && ['healthy', 'stored'].includes(previous.status)
       && !isExhausted(previous.id)
       && !store.failoverCandidateProblem?.(previous)) {
