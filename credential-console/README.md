@@ -606,7 +606,7 @@ account, and model filters but intentionally ignores the single-device selector.
 
 A device row records one credential *issuance*, not a machine. It is identified by a
 self-asserted member label plus a name somebody typed; revoking it only marks the row. Its
-original `account_id` remains immutable, while additive policy fields select another allowed
+original `account_id` changes only when that account is deleted or blocked for the device, while additive policy fields select another allowed
 account without issuing a new token. Older deployments had no policy fields, so moving a machine
 to another account appended a second row and the flat list only ever grew.
 
@@ -673,7 +673,7 @@ reassigned. There is no un-merge — revoke the credential instead.
 
 Every active Claude credential row has its own account selector. The CSRF-protected console action
 adds the chosen registered Claude account to that exact device's allowlist and selects it; it never
-changes the immutable original `account_id`, reissues the device token, re-encrypts a provider
+changes the original `account_id`, reissues the device token, re-encrypts a provider
 credential, or touches another row sharing the same machine handle. The next request resolves the
 new selection. A request already in flight keeps the account it resolved at its start.
 
