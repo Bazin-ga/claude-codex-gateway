@@ -26,7 +26,12 @@ import { acquireHomeLock } from './lib/home-lock.js';
 import { handleClaudeProxy } from './lib/proxy.js';
 import { CODEX_PROXY_PREFIX, handleCodexProxy } from './lib/codex-proxy.js';
 import { codexQuotaSignal } from './lib/codex-quota-signal.js';
-import { applyFailoverEdit, quotaExhaustion, recheckExhaustedAccounts } from './lib/account-failover.js';
+import {
+  applyFailoverEdit,
+  EXHAUSTION_READING_MAX_AGE_MS,
+  quotaExhaustion,
+  recheckExhaustedAccounts,
+} from './lib/account-failover.js';
 import { isCodexApiKeyAccount } from './lib/codex-api-key.js';
 import { OPENAI_LONG_CONTEXT_ABOVE, summarizeApiSpend } from './lib/openai-api-pricing.js';
 import { BEDROCK_PROXY_PREFIX, handleBedrockProxy } from './lib/bedrock-proxy.js';
@@ -478,7 +483,8 @@ export async function createCredentialConsole(options = {}) {
       store,
       refreshUsage: (accountId) => closing
         ? null
-        : usageMonitor.refreshAccount?.(accountId) ?? null,
+        : usageMonitor.recentReading?.(accountId, EXHAUSTION_READING_MAX_AGE_MS)
+          ?? usageMonitor.refreshAccount?.(accountId) ?? null,
       exhaustion: options.quotaExhaustion ?? quotaExhaustion,
       log,
       shouldStop: () => closing,

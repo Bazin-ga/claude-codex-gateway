@@ -15,10 +15,13 @@ import {
   claudeModelFamily,
   claudeQuotaRejection,
   normalizeAccountFailover,
+  EXHAUSTION_READING_MAX_AGE_MS,
+  EXHAUSTION_RECHECK_INTERVAL_MS,
   recheckExhaustedAccounts,
   usageShowsExhausted,
   usageShowsRecovered,
 } from '../lib/account-failover.js';
+import { UsageMonitor } from '../lib/usage.js';
 
 // Large enough to span several chunks, so a replay that resent only part of
 // the buffered body cannot pass by accident.
@@ -774,6 +777,50 @@ test('a refused account is re-checked at most every few minutes', async () => {
   await recheckExhaustedAccounts({ store, exhaustion, refreshUsage, now: start + 7 * 60_000 });
   assert.deepEqual(reads, ['a'], 'once per interval');
   assert.ok(exhaustion.exhausted('a', start + 7 * 60_000), 'still used up, so still skipped');
+});
+
+test('a re-check right after the usage poll still sees the recovery', async (t) => {
+  // The live failure: the poll and the re-check run on timers that fire
+  // together, and the usage endpoint answers the second call with a 429.
+  const { store, accounts } = await fleet({ backups: [] });
+  let calls = 0;
+  let status = 200;
+  const monitor = new UsageMonitor({
+    store,
+    home: store.home,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ seven_day: { utilization: 3, resets_at: null } }), { status });
+    },
+  });
+  t.after(() => monitor.stop());
+  const id = accounts.home.id;
+  await monitor.refreshAccount(id);
+  status = 429;
+  await monitor.refreshAccount(id);
+  assert.equal(monitor.snapshotForAccount(id).status, 'stale');
+  assert.equal(calls, 2);
+
+  const now = Date.now();
+  const exhaustion = new QuotaExhaustion();
+  exhaustion.mark(id, { resetsAtMs: now + 3_600_000, claim: 'seven_day' }, now - EXHAUSTION_RECHECK_INTERVAL_MS);
+  await recheckExhaustedAccounts({
+    store,
+    exhaustion,
+    refreshUsage: (accountId) => monitor.recentReading(accountId, EXHAUSTION_READING_MAX_AGE_MS),
+    now,
+  });
+  assert.equal(exhaustion.exhausted(id, now), null, 'the reading from moments ago clears it');
+  assert.equal(calls, 2, 'without asking the throttled endpoint again');
+
+  await monitor.recentReading(id, EXHAUSTION_READING_MAX_AGE_MS, now + EXHAUSTION_READING_MAX_AGE_MS + 60_000);
+  assert.equal(calls, 3, 'an old reading is not reused');
+  assert.ok(EXHAUSTION_READING_MAX_AGE_MS < EXHAUSTION_RECHECK_INTERVAL_MS);
+
+  status = 401;
+  await monitor.refreshAccount(id);
+  await monitor.recentReading(id, EXHAUSTION_READING_MAX_AGE_MS);
+  assert.equal(calls, 5, 'nor is one followed by a failure other than throttling');
 });
 
 test('before sending, only a backup believed usable is moved to', { timeout: 20_000 }, async (t) => {
