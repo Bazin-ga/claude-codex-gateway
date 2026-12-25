@@ -53,6 +53,12 @@ export const FAILOVER_UNKNOWN_RESET_MS = 15 * 60_000;
 export const EXHAUSTION_RECHECK_INTERVAL_MS = 5 * 60_000;
 
 /**
+ * The oldest usage reading a re-check accepts instead of asking again. Shorter
+ * than the interval above, so the reading was always taken after the refusal.
+ */
+export const EXHAUSTION_READING_MAX_AGE_MS = 4 * 60_000;
+
+/**
  * Remaining quota a usage reading has to show before a refused account is
  * believed recovered. Above zero rather than at it: a window reported at 99.6%
  * used is the reading the upstream refuses on, rounded.

@@ -339,6 +339,22 @@ export class UsageMonitor {
     return this.#trackRefresh(this.#refreshAccountAndPersist(accountId));
   }
 
+  /**
+   * A reading no older than `maxAgeMs`, asking the upstream only when there is
+   * none. The usage endpoint throttles a second call right after the first, so
+   * a caller running on its own timer beside the poll would otherwise collect
+   * that 429 every time and never see a reading. A poll throttled since then
+   * does not spoil the reading before it; any other failure does.
+   */
+  recentReading(accountId, maxAgeMs, now = Date.now()) {
+    const snapshot = this.snapshotForAccount(accountId);
+    const age = now - Date.parse(String(snapshot?.fetched_at ?? ''));
+    const usable = snapshot?.status === 'available'
+      || (snapshot?.status === 'stale' && snapshot.last_error === 'upstream_429');
+    if (usable && age >= 0 && age <= maxAgeMs) return { ...snapshot, status: 'available' };
+    return this.refreshAccount(accountId);
+  }
+
   async #refreshAccountAndPersist(accountId) {
     const account = this.store.publicAccounts().find((entry) => entry.id === accountId);
     if (account) await this.#refreshAccount(account);
