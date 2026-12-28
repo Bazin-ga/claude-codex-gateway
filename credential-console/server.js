@@ -1734,8 +1734,8 @@ export async function createCredentialConsole(options = {}) {
       const session = requireSession(req, res);
       if (!session) return;
       const form = await readForm(req).catch(() => ({}));
-      if (!checkCsrf(session, form) || (req.headers.origin && req.headers.origin !== new URL(publicBaseUrl).origin)) {
-        sendHtml(res, 403, messageView('Request refused (请求被拒绝)', 'Invalid CSRF token or origin (令牌或请求来源无效).', { error: true, openMode }));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused (请求被拒绝)', 'Invalid CSRF token (令牌无效).', { error: true, openMode }));
         return;
       }
       const actor = session.admin_identity ?? 'anonymous';

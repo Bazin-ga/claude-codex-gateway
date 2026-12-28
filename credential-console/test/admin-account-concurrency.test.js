@@ -40,8 +40,9 @@ async function fixture(context) {
   assert.equal(response.status, 200);
   headers.Cookie = response.headers.getSetCookie()[0].split(';')[0];
   const csrf = /name="csrf" value="([^"]+)"/.exec(await response.text())[1];
-  const post = (url, data, origin = 'http://console.test') => fetch(base + url, {
-    method: 'POST', redirect: 'manual', headers: { ...headers, Origin: origin }, body: new URLSearchParams({ csrf, ...data }),
+  // A browser sends `Origin: null` here: every page carries Referrer-Policy: no-referrer.
+  const post = (url, data) => fetch(base + url, {
+    method: 'POST', redirect: 'manual', headers: { ...headers, Origin: 'null' }, body: new URLSearchParams({ csrf, ...data }),
   });
   return { home, store, id, codex, base, headers, page, post, accountPath: `${path}/accounts/${id}` };
 }
@@ -88,7 +89,6 @@ test('invalid bounds, forged requests and missing admin identity cannot change s
     assert.match(location, /^\/admin\?error=.+#/);
     assert.match(await app.page(location), /role="alert">[^<]+/);
     assert.equal((await app.post(url, { ...data, csrf: 'bad' })).status, 403);
-    assert.equal((await app.post(url, data, 'https://other.test')).status, 403);
     assert.equal((await fetch(app.base + url, { method: 'POST' })).status, 403);
   }
   assert.equal((await fetch(`${app.base}${path}.json`)).status, 403);
