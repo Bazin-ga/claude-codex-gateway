@@ -806,7 +806,14 @@ export function beginFailover({
     // made the device's own: one made because a single model's allowance ran
     // out leaves every other model on the account the device is on.
     accountWide: false,
-    revalidate(candidate, { device: currentDevice = device, family: requestFamily = family } = {}) {
+    /**
+     * Whether an account picked before a wait may still be used after it:
+     * still routed to (`members` is the pool as it is now), and still usable.
+     */
+    revalidate(candidate, { device: currentDevice = device, family: requestFamily = family, members = [] } = {}) {
+      const chain = normalizeAccountFailover(store.accountById(homeAccount.id)?.failover);
+      if (candidate.id !== homeAccount.id && !members.includes(candidate.id)
+        && !(chain.enabled && chain.backup_account_ids.includes(candidate.id))) return null;
       return chooseFailoverAccount({
         store, homeAccount, pool: [candidate], family: requestFamily, exhaustion,
         usageSnapshotFor: snapshot, exhaustedBy, allowLastResort: false, now: now(),

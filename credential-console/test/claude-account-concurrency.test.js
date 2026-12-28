@@ -65,9 +65,9 @@ async function fixture(context, respond, options = {}) {
   const url = await listen(context, (req, res) => handleClaudeProxy(req, res, {
     store, concurrency, exhaustion, upstreamBaseUrl, requestMetrics: { enqueueRequest: (row) => metrics.push(row) },
   }));
-  const start = ({ payload = body, headers = {}, path = 'messages', partial = false } = {}) => {
+  const start = ({ payload = body, headers = {}, path = 'messages', partial = false, agent = false } = {}) => {
     const request = http.request(`${url}/claude/v1/${path}`, {
-      method: 'POST', agent: false, headers: { 'x-api-key': 'device', 'content-type': 'application/json', ...headers },
+      method: 'POST', agent, headers: { 'x-api-key': 'device', 'content-type': 'application/json', ...headers },
     });
     const done = new Promise((resolve, reject) => {
       request.once('error', reject);
@@ -546,5 +546,56 @@ test('after a wait an unhealthy account with no backup still answers for itself;
     assert.equal((await client.done).status, expected);
     await until(() => gateway.load().active === 0);
   }
+  assert.deepEqual(gateway.calls, ['home']);
+});
+
+test('a refusal before the upload ends leaves the keep-alive connection usable and is recorded', async (context) => {
+  const gateway = await fixture(context, (req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end('{"refused":true}');
+  });
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  context.after(() => agent.destroy());
+  for (let turn = 1; turn <= 2; turn += 1) {
+    const client = gateway.start({ payload: 'x'.repeat(600000), agent });
+    assert.equal((await client.done).status, 400);
+    await until(() => gateway.metrics.length === turn);
+  }
+  assert.equal(gateway.load().active, 0);
+});
+
+for (const [kind, headers] of [['quota', quota], ['burst', {}]]) {
+  test(`a superseded ${kind} 429 that never ends is closed`, async (context) => {
+    let closed = 0;
+    const gateway = await fixture(context, (req, res, id) => {
+      req.resume();
+      if (id !== 'home') { res.end(id); return; }
+      res.once('close', () => { closed += 1; });
+      res.writeHead(429, headers);
+      const timer = setInterval(() => res.write('.'), 20);
+      res.once('close', () => clearInterval(timer));
+    });
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+    assert.equal((await gateway.start().done).text, 'backup');
+    await until(() => closed === 1);
+  });
+}
+
+test('a backup taken out of the pool while a request waits for it is not used', async (context) => {
+  const gateway = await fixture(context, (req, res, id) => {
+    req.resume();
+    if (id === 'home') res.writeHead(429, quota).end('ORIGINAL');
+    else res.end(id);
+  }, { balance_enabled: true });
+  const headers = { 'x-claude-code-session-id': 's' };
+  gateway.concurrency.rememberSession(`${context.name}\ns\n`, 'home');
+  const busy = gateway.hold('backup');
+  const client = gateway.start({ headers });
+  await until(() => gateway.load('backup').waiting === 1);
+  gateway.settings.accounts.backup.balanced = false;
+  busy.release();
+  const answer = await client.done;
+  assert.equal(answer.status, 429);
+  assert.equal(answer.text, 'ORIGINAL');
   assert.deepEqual(gateway.calls, ['home']);
 });

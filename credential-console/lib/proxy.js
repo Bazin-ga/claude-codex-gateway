@@ -1011,7 +1011,7 @@ export async function handleClaudeProxy(req, res, {
       if (stopped() || metricFinalized || pendingOutcome || !req.complete) return;
       drainingQueuedUpload = false;
       send();
-    }, 1));
+    }, 10));
     bodyAccumulator.resume();
   };
   const sendUpstream = (bodyBuffer) => {
@@ -1082,7 +1082,11 @@ export async function handleClaudeProxy(req, res, {
                   waited ||= result.waitedMs > 0;
                   if (waited) {
                     if (!refreshDevice()) break;
-                    const eligible = failover.revalidate(backup, { device, family });
+                    const eligible = failover.revalidate(backup, {
+                      device,
+                      family,
+                      members: pool.length ? currentPool(settingsForRequest()).map((member) => member.id) : [],
+                    });
                     if (!eligible) continue;
                     backup = eligible;
                   }
@@ -1093,7 +1097,8 @@ export async function handleClaudeProxy(req, res, {
                 superseded = true;
                 recordFailedOverAttempt(exhausted, status);
                 activeUpstreamRes = null;
-                upstreamRes.resume();
+                // Nobody reads this answer any more, and it may never end.
+                upstreamRes.destroy();
                 const resetsAtMs = entry?.until ?? rejection.resetsAtMs;
                 log('claude_proxy_quota_failover', {
                   stage: 'response',
@@ -1171,7 +1176,7 @@ export async function handleClaudeProxy(req, res, {
             account = backup;
             headers.authorization = `Bearer ${token}`;
             upstreamRes.once('error', () => {});
-            upstreamRes.resume();
+            upstreamRes.destroy();
             if (!requestBodyFinished) {
               // The upstream answered before the upload ended. Keep reading
               // the client into the buffer, but stop feeding a request that
@@ -1255,6 +1260,12 @@ export async function handleClaudeProxy(req, res, {
     function forwardResponse(upstreamRes, status, family, source = upstreamRes) {
       attemptSettled = true;
       activeUpstreamRes = source;
+      if (status >= 400 && !requestBodyFinished) {
+        // Refused before the upload ended: the upstream has stopped reading,
+        // so take the rest in here or the client's connection stalls.
+        bodyAccumulator.unpipe(upstreamReq);
+        bodyAccumulator.resume();
+      }
       if (status >= 200 && status < 300) {
         if (sessionKey) concurrency.rememberSession(sessionKey, account.id);
         exhaustion.succeeded(account.id, Date.now(), { family });
