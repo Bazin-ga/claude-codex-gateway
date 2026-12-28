@@ -265,6 +265,8 @@ test('disconnect during quota failover cancels the backup wait', async (context)
   assert.equal(gateway.load().active, 0);
   assert.equal(gateway.load('backup').active, 0);
   assert.equal(gateway.metrics.at(-1).outcome, 'client_disconnected');
+  assert.equal(gateway.metrics.at(-1).accountId, 'backup');
+  assert.equal(gateway.metrics.at(-1).accountAlias, 'backup');
   assert.deepEqual(gateway.calls, ['home']);
 });
 
@@ -342,4 +344,207 @@ test('balancing off waits for home; token counting bypasses admission', async (c
   assert.equal(gateway.load().last_minute, 1);
   busy.release();
   assert.equal((await client.done).text, 'home');
+});
+
+for (const status of [529, 503]) {
+  test(`truncated ${status} settles once per attempt and frees the slot`, { timeout: 5000 }, async (context) => {
+    const gateway = await fixture(context, (req, res, id, attempt) => {
+      req.resume();
+      req.on('end', () => {
+        if (attempt === 3 && status === 529) return res.end('ok');
+        res.writeHead(status, { 'content-length': '100', 'retry-after': '0' });
+        res.write('x', () => setTimeout(() => res.destroy(), 10));
+      });
+    });
+    const result = await gateway.start().done;
+    assert.equal(result.status, status === 529 ? 200 : 502);
+    assert.equal(gateway.calls.length, 3);
+    assert.equal(gateway.load().last_minute, 1);
+    assert.equal(gateway.load().active, 0);
+  });
+}
+
+for (const reason of ['busy', 'missing credential']) {
+  test(`a streaming burst refusal keeps home occupied when backup is ${reason}`, async (context) => {
+    let pending;
+    const gateway = await fixture(context, (req, res, id, attempt) => {
+      req.resume();
+      if (attempt > 1) return res.end('ok');
+      pending = res;
+      res.writeHead(429).write('busy');
+    });
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+    const busy = reason === 'busy' ? gateway.hold('backup') : null;
+    gateway.store.accountCredential = (id) => id === 'home' ? { oauth_token: id } : null;
+    const first = gateway.start();
+    await new Promise((resolve) => first.request.once('response', resolve));
+    assert.equal(gateway.load().active, 1);
+    assert.equal(gateway.load('backup').active, busy ? 1 : 0);
+    const second = gateway.start();
+    await until(() => gateway.load().waiting === 1);
+    assert.deepEqual(gateway.calls, ['home']);
+    pending.end();
+    assert.equal((await first.done).text, 'busy');
+    assert.equal((await second.done).status, 200);
+    busy?.release();
+    assert.equal(gateway.load().active, 0);
+  });
+}
+
+for (const reason of ['unreadable', 'timeout', 'full']) {
+  test(`quota refusal preserves body, headers and metrics when backup is ${reason}`, async (context) => {
+    const gateway = await fixture(context, (req, res) => {
+      req.resume();
+      res.writeHead(429, { ...quota, 'retry-after': '12' }).end('ORIGINAL');
+    }, { enabled: reason !== 'unreadable', wait_seconds: 1, max_waiting: reason === 'full' ? 0 : 1 });
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+    const busy = reason === 'unreadable' ? null : gateway.hold('backup');
+    gateway.store.accountCredential = (id) => {
+      if (id === 'backup') throw new Error('credential unavailable');
+      return { oauth_token: id };
+    };
+    const result = await gateway.start().done;
+    busy?.release();
+    assert.equal(result.status, 429);
+    assert.equal(result.text, 'ORIGINAL');
+    assert.equal(result.headers['retry-after'], '12');
+    assert.equal(result.headers['x-gateway-queue'], undefined);
+    await until(() => gateway.metrics.length > 0);
+    assert.deepEqual(gateway.metrics.map((row) => [row.accountId, row.outcome]), [['home', 'completed']]);
+    assert.deepEqual(gateway.calls, ['home']);
+    assert.equal(gateway.load('backup').active, 0);
+  });
+}
+
+for (const disconnect of [false, true]) {
+  test(`preflight backup queue ${disconnect ? 'disconnect' : 'refusal'} identifies the backup`, async (context) => {
+    const gateway = await fixture(context, (req, res) => res.end(), { wait_seconds: disconnect ? 5 : 0 });
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+    gateway.accounts.backup.alias = 'alternative';
+    gateway.exhaustion.mark('home');
+    const busy = gateway.hold('backup');
+    const client = gateway.start();
+    if (disconnect) {
+      client.done.catch(() => {});
+      await until(() => gateway.load('backup').waiting === 1);
+      client.request.destroy();
+    } else assert.equal((await client.done).status, 429);
+    await until(() => gateway.metrics.length > 0);
+    busy.release();
+    const row = gateway.metrics[0];
+    assert.equal(row.accountId, 'backup');
+    assert.equal(row.accountAlias, 'alternative');
+    assert.equal(row.outcome, disconnect ? 'client_disconnected' : 'queue_timeout');
+    assert.deepEqual(gateway.calls, []);
+  });
+}
+
+for (const change of ['blocked', 'unhealthy', 'empty']) {
+  test(`a queued sticky pool member is rechecked after a ${change} change`, async (context) => {
+    const gateway = await fixture(context, (req, res, id) => res.end(id), { balance_enabled: true, spill_seconds: 6 });
+    const busy = gateway.hold('backup');
+    gateway.concurrency.rememberSession(`${gateway.device.id}\nsticky\n`, 'backup');
+    const client = gateway.start({ headers: { 'x-claude-code-session-id': 'sticky' } });
+    await until(() => gateway.load('backup').waiting === 1);
+    if (change === 'blocked') {
+      gateway.store.deviceByToken = () => ({ ...gateway.device, blocked_account_ids: ['blocked', 'backup'] });
+    } else if (change === 'unhealthy') gateway.accounts.backup.status = 'unhealthy';
+    else gateway.settings.balance_enabled = false;
+    const reads = [];
+    gateway.store.accountCredential = (id) => { reads.push(id); return { oauth_token: id }; };
+    busy.release();
+    assert.equal((await client.done).text, 'home');
+    assert.deepEqual(reads, ['home']);
+    assert.equal(gateway.load('backup').active, 0);
+  });
+}
+
+test('reselecting a pool member does not restart the queue deadline', async (context) => {
+  const gateway = await fixture(context, (req, res) => res.end(), { balance_enabled: true, wait_seconds: 1 });
+  const home = gateway.hold('home');
+  const backup = gateway.hold('backup');
+  const waits = [];
+  const acquire = gateway.concurrency.acquire.bind(gateway.concurrency);
+  gateway.concurrency.acquire = (options) => { waits.push(options.waitMs); return acquire(options); };
+  const client = gateway.start();
+  await until(() => gateway.load().waiting === 1);
+  await delay(100);
+  gateway.accounts.home.status = 'unhealthy';
+  home.release();
+  assert.equal((await client.done).status, 429);
+  assert.equal(waits.length, 2);
+  assert.ok(waits[1] <= waits[0] - 80);
+  backup.release();
+  assert.deepEqual(gateway.calls, []);
+});
+
+test('an ordinary admission rechecks a replaced device before using its selected account', async (context) => {
+  const gateway = await fixture(context, (req, res) => res.end('unexpected'));
+  const busy = gateway.hold('home');
+  const client = gateway.start();
+  await until(() => gateway.load().waiting === 1);
+  gateway.store.deviceByToken = () => ({ ...gateway.device, blocked_account_ids: ['home'] });
+  busy.release();
+  assert.equal((await client.done).status, 403);
+  assert.deepEqual(gateway.calls, []);
+  assert.equal(gateway.load().active, 0);
+});
+
+test('an incomplete upload abandoned while waiting for a backup is never replayed', async (context) => {
+  const gateway = await fixture(context, (req, res) => res.writeHead(429, quota).end('ORIGINAL'));
+  gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+  const busy = gateway.hold('backup');
+  const client = gateway.start({ partial: true });
+  client.done.catch(() => {});
+  await until(() => gateway.load('backup').waiting === 1);
+  client.request.write(Buffer.alloc(1300000));
+  await delay(20);
+  client.request.destroy();
+  busy.release();
+  await until(() => gateway.load('backup').active === 0 && gateway.load('backup').waiting === 0);
+  assert.deepEqual(gateway.calls, ['home']);
+});
+
+for (const change of ['blocked', 'unhealthy', 'exhausted']) {
+  test(`quota backup becoming ${change} during admission is skipped before credential lookup`, async (context) => {
+    const gateway = await fixture(context, (req, res, id) => {
+      req.resume();
+      if (id === 'home') res.writeHead(429, quota).end('ORIGINAL');
+      else res.end(id);
+    });
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup', 'spare'] };
+    const busy = gateway.hold('backup');
+    const client = gateway.start();
+    await until(() => gateway.load('backup').waiting === 1);
+    if (change === 'blocked') gateway.store.deviceByToken = () => ({ ...gateway.device, blocked_account_ids: ['backup'] });
+    else if (change === 'unhealthy') gateway.accounts.backup.status = 'unhealthy';
+    else gateway.exhaustion.mark('backup');
+    const reads = [];
+    gateway.store.accountCredential = (id) => { reads.push(id); return { oauth_token: id }; };
+    busy.release();
+    assert.equal((await client.done).text, 'spare');
+    assert.deepEqual(reads, ['spare']);
+    assert.equal(gateway.load('backup').active, 0);
+  });
+}
+
+test('after a wait an unhealthy account with no backup still answers for itself; a disabled or blocked one does not', async (context) => {
+  const gateway = await fixture(context, (req, res) => { req.resume(); res.end('ok'); });
+  const cases = [
+    [() => { gateway.accounts.home.status = 'unhealthy'; }, 200],
+    [() => { gateway.accounts.home.status = 'disabled'; }, 403],
+    [() => { gateway.device.blocked_account_ids = ['home']; }, 403],
+  ];
+  for (const [change, expected] of cases) {
+    gateway.accounts.home.status = 'healthy';
+    gateway.device.blocked_account_ids = [];
+    const busy = gateway.hold('home');
+    const client = gateway.start();
+    await until(() => gateway.load().waiting === 1);
+    change();
+    busy.release();
+    assert.equal((await client.done).status, expected);
+    await until(() => gateway.load().active === 0);
+  }
+  assert.deepEqual(gateway.calls, ['home']);
 });

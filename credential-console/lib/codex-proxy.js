@@ -47,6 +47,8 @@ import {
   beginFailover,
   codexQuotaRejection,
   codexRateLimitHeaders,
+  deviceBlocksAccount,
+  knownExhausted,
   quotaExhaustion,
   sendCachedRefusal,
 } from './account-failover.js';
@@ -325,7 +327,9 @@ export async function handleCodexProxy(req, res, {
   const inferenceRequest = req.method === 'POST';
   const controller = new AbortController();
   let slot = null;
-  let acquiring = false;
+  let waitingFor = null;
+  let burstSlot = null;
+  let waited = false;
   const releaseSlot = () => {
     const held = slot;
     slot = null;
@@ -334,6 +338,8 @@ export async function handleCodexProxy(req, res, {
   const stop = () => {
     controller.abort();
     releaseSlot();
+    burstSlot?.release();
+    burstSlot = null;
   };
   const gone = () => controller.signal.aborted || res.destroyed || req.aborted || res.writableEnded;
   if (inferenceRequest) {
@@ -373,28 +379,31 @@ export async function handleCodexProxy(req, res, {
   const settingsForRequest = () => store.accountConcurrencySettings?.() ?? ACCOUNT_CONCURRENCY_DEFAULTS;
   const settings = inferenceRequest ? settingsForRequest() : ACCOUNT_CONCURRENCY_DEFAULTS;
   const limitsFor = (id) => accountLimits(settingsForRequest(), id);
-  const homeId = device.account_failover?.home_account_id;
-  const poolHome = settings.balance_enabled && homeId ? store.accountById(homeId) : account;
-  const pool = settings.balance_enabled && poolHome
-    ? balancePool({ ...selection, homeAccount: poolHome, settings, now: now() })
-    : [];
+  const selectedId = account.id;
+  const homeId = device.account_failover?.home_account_id ?? selectedId;
+  let poolHome = settings.balance_enabled ? store.accountById(homeId) : account;
+  const currentPool = (currentSettings) => balancePool({
+    ...selection, homeAccount: poolHome, settings: currentSettings, now: now(),
+  });
+  let pool = settings.balance_enabled ? currentPool(settings) : [];
   const sessionId = req.headers['session-id'];
-  const key = pool.length && sessionId ? `${device.id}\n${sessionId}\n` : null;
+  let key = pool.length && sessionId ? `${device.id}\n${sessionId}\n` : null;
   const preferredId = key ? concurrency.sessionAccount(key) : null;
-  const acquire = async (accountIds, preferred = null) => {
+  const waitBudget = settings.wait_seconds * 1000;
+  const acquire = async (target, accountIds, preferred, waitMs) => {
     releaseSlot();
-    acquiring = true;
+    waitingFor = target;
     const result = await concurrency.acquire({
       accountIds, preferredId: preferred, deviceId: device.id, limitsFor,
-      waitMs: settings.wait_seconds * 1000, maxWaiting: settings.max_waiting,
+      waitMs, maxWaiting: settings.max_waiting,
       spillMs: settings.spill_seconds * 1000, signal: controller.signal,
     });
-    acquiring = false;
+    waitingFor = null;
     if (result.ok) slot = result;
     if (gone()) releaseSlot();
     if (result.waitedMs >= 1000) {
       log('codex_proxy_queued', {
-        account_id: result.accountId ?? preferred ?? accountIds[0],
+        account_id: result.accountId ?? target.id,
         device_id: device.id,
         waited_ms: result.waitedMs,
       });
@@ -409,28 +418,87 @@ export async function handleCodexProxy(req, res, {
       ...(!req.readableEnded ? { Connection: 'close' } : {}),
     });
   };
-  const initialSlot = async (ids, preferred) => {
-    const result = await acquire(ids, preferred);
+  let remainingWait = waitBudget;
+  const initialSlot = async (members, preferred = null) => {
+    const target = members.find((member) => member.id === preferred) ?? members[0];
+    const result = await acquire(target, members.map((member) => member.id), preferred, remainingWait);
+    const attribution = { accountId: target.id, accountAlias: target.alias };
     if (gone() || result.code === 'aborted') {
-      recordRejected(null, 'client_disconnected');
+      recordRejected(null, 'client_disconnected', attribution);
       return false;
     }
-    if (result.ok) return true;
-    recordRejected(429, result.code);
-    refuseQueue(result, preferred ?? ids[0]);
-    return false;
+    if (!result.ok) {
+      recordRejected(429, result.code, attribution);
+      refuseQueue(result, target.id);
+      return false;
+    }
+    if (result.waitedMs > 0) {
+      waited = true;
+      remainingWait = Math.max(0, remainingWait - result.waitedMs);
+      selection.device = store.deviceByToken(token);
+      if (!selection.device) {
+        recordRejected(401, 'rejected', attribution);
+        sendJson(res, 401, errorBody('authentication_error', 'unauthorized'));
+        return false;
+      }
+    }
+    return true;
   };
-  if (pool.length) {
-    if (!await initialSlot(pool.map((member) => member.id), preferredId) || gone()) return;
+  const eligibleBackup = (candidate, currentDevice) => candidate && currentDevice
+    && candidate.provider === 'codex' && ['healthy', 'stored'].includes(candidate.status)
+    && !(Date.parse(candidate.expires_at) <= now())
+    && !deviceBlocksAccount(currentDevice, candidate.id)
+    && !store.failoverCandidateProblem?.(candidate) && acceptCandidate(candidate)
+    && !knownExhausted(candidate.id, {
+      exhaustion, snapshot: mergedUsage(candidate.id), exhaustedBy: selection.exhaustedBy, now: now(),
+    });
+  while (pool.length) {
+    if (!await initialSlot(pool, preferredId) || gone()) return;
+    if (slot.waitedMs > 0) {
+      poolHome = store.accountById(homeId);
+      pool = currentPool(settingsForRequest());
+    }
     account = pool.find((member) => member.id === slot.accountId);
+    if (account) break;
+    releaseSlot();
+    if (!pool.length) {
+      key = null;
+      account = store.accountById(selectedId);
+    }
   }
-  const failover = inferenceRequest ? beginFailover({
+  const unavailable = () => {
+    recordRejected(403);
+    sendJson(res, 403, errorBody('permission_error', 'account unavailable'));
+  };
+  if (!account) return unavailable();
+  const preflight = () => beginFailover({
     ...selection, account, pool, poolHome, log, logPrefix: 'codex_proxy', now,
-  }) : null;
-  if (failover) {
-    account = failover.account;
-    accountId = account.id;
+  });
+  let failover = inferenceRequest ? preflight() : null;
+  if (failover) account = failover.account;
+  while (failover && !failover.refusal && slot?.accountId !== account.id) {
+    if (!await initialSlot([account]) || gone()) return;
+    if (!waited) break;
+    account = store.accountById(slot.accountId);
+    if (failover.failedOverFrom && !eligibleBackup(account, selection.device)) {
+      const backup = failover.nextBackup({ allowLastResort: false });
+      if (backup) {
+        releaseSlot();
+        account = backup;
+        failover.moveTo(account);
+        continue;
+      }
+      // Nothing better to offer: unless it is a hard no, checked next, the
+      // account answers for itself, as it would without a wait.
+    }
+    if (!account || account.provider !== 'codex' || account.status === 'disabled'
+      || deviceBlocksAccount(selection.device, account.id)) return unavailable();
+    if (!failover.failedOverFrom && slot.waitedMs > 0) {
+      failover = preflight();
+      account = failover.account;
+    }
   }
+  if (settings.enabled || settings.balance_enabled) accountId = account.id;
 
   // The account was refused for quota and has not reset, and no backup can
   // take the request: answer with that refusal now — the same body and headers
@@ -448,10 +516,6 @@ export async function handleCodexProxy(req, res, {
     });
     sendCachedRefusal(res, failover.refusal, now());
     return;
-  }
-
-  if (inferenceRequest && slot?.accountId !== account.id) {
-    if (!await initialSlot([account.id]) || gone()) return;
   }
 
   // The credit guard, ahead of everything else: once the included quota is
@@ -681,6 +745,31 @@ export async function handleCodexProxy(req, res, {
     return;
   }
 
+  const bufferedUpload = [];
+  if (waited && declaredLength <= MAX_REQUEST_BYTES) {
+    let bytes = gatePrefix?.bytes ?? 0;
+    try {
+      const remaining = gatePrefix?.ended ? [] : req.iterator({ destroyOnReturn: false });
+      for await (const chunk of remaining) {
+        if (gone()) return recordRejected(null, 'client_disconnected');
+        bufferedUpload.push(chunk);
+        bytes += chunk.length;
+        if (bytes > MAX_REQUEST_BYTES) break;
+      }
+    } catch {
+      return recordRejected(null, 'client_disconnected');
+    }
+    if (bytes > MAX_REQUEST_BYTES && maxRequestBytes !== null) {
+      recordRejected(413, 'request_too_large');
+      sendJson(res, 413, errorBody('invalid_request_error', 'request body too large'), { Connection: 'close' });
+      return;
+    }
+    if (bytes <= MAX_REQUEST_BYTES) {
+      await new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+      if (gone() || !req.complete || req.socket.destroyed) return recordRejected(null, 'client_disconnected');
+    }
+  }
+
   // Which upstream this attempt goes to. Not fixed for the request: a quota
   // failover can move it from chatgpt.com to the OpenAI API, so the retry
   // re-points all three before it is sent.
@@ -820,6 +909,7 @@ export async function handleCodexProxy(req, res, {
         });
       }
     }
+    const metricAccount = outcome === 'client_disconnected' && waitingFor ? waitingFor : account;
     enqueueMetricSafely(requestMetrics, {
       startedAtMs,
       method: req.method ?? 'UNKNOWN',
@@ -827,8 +917,8 @@ export async function handleCodexProxy(req, res, {
       deviceId: device.id,
       machineId: device.machine_id ?? null,
       memberLabel: device.member_label,
-      accountId: account.id,
-      accountAlias: account.alias,
+      accountId: metricAccount.id,
+      accountAlias: metricAccount.alias,
       model: gateRecordedModel ?? metadata.model ?? null,
       stream: typeof metadata.stream === 'boolean' ? metadata.stream : null,
       statusCode: Number.isInteger(statusCode) ? statusCode : null,
@@ -841,7 +931,7 @@ export async function handleCodexProxy(req, res, {
       responseBytes: responseObservation?.bytes?.() ?? 0,
       upstreamRequestId,
       ...safeUsageSnapshot(responseObservation),
-    }, { accountId: account.id, deviceId: device.id, conversation });
+    }, { accountId: metricAccount.id, deviceId: device.id, conversation });
   };
 
   // Usage lands in the terminal SSE event, which can arrive after the last byte
@@ -1026,41 +1116,52 @@ export async function handleCodexProxy(req, res, {
   // an exhausted one.
   const nextBackupWithCredential = async (quota) => {
     const next = () => failover.nextBackup({ allowLastResort: quota });
+    let backupWait = waitBudget;
+    let refresh = false;
     for (let backup = next(); backup; backup = next()) {
       // The body has already been judged against the home account's gate, not
       // this one's. A paid API-key backup with its guard on only takes a model
       // the guard allows; a body whose model is not known yet is not sent.
-      if (isCodexApiKeyAccount(backup)
-        && normalizeCodexGuard(backup.codex_guard).enabled
-        && !codexGuardAllowsModel(requestMetadata.snapshot()?.model ?? null)) {
-        continue;
-      }
       if (quota) {
-        const result = await acquire([backup.id]);
-        if (gone() || metricFinalized) return null;
-        if (!result.ok) {
-          pendingOutcome = result.code;
-          refuseQueue(result, backup.id);
-          return null;
+        const result = await acquire(backup, [backup.id], null, backupWait);
+        if (gone() || metricFinalized || !result.ok) return null;
+        if (result.waitedMs > 0) {
+          refresh = true;
+          backupWait = Math.max(0, backupWait - result.waitedMs);
+        }
+        if (refresh) {
+          backup = store.accountById(backup.id);
+          if (!eligibleBackup(backup, store.deviceByToken(token))) {
+            releaseSlot();
+            continue;
+          }
         }
       } else {
-        releaseSlot();
-        slot = concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor });
-        if (!slot) continue;
-      }
-      if (!acceptCandidate(backup) || (normalizeCodexCreditGuard(backup.codex_credit_guard).enabled
-        && includedQuotaExhaustion(mergedUsage(backup.id), now()))) {
-        releaseSlot();
-        continue;
+        burstSlot = concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor });
+        if (!burstSlot) continue;
       }
       try {
+        if (isCodexApiKeyAccount(backup) && normalizeCodexGuard(backup.codex_guard).enabled
+          && !codexGuardAllowsModel(requestMetadata.snapshot()?.model ?? null)) continue;
+        if ((settings.enabled || pool.length) && normalizeCodexCreditGuard(backup.codex_credit_guard).enabled
+          && includedQuotaExhaustion(mergedUsage(backup.id), now())) continue;
         const backupCredential = await readCredential(backup);
         if (gone() || metricFinalized) return null;
-        if (backupCredential.expiresAtMs > now()) return { backup, credential: backupCredential };
+        if (backupCredential.expiresAtMs > now()) {
+          if (burstSlot) {
+            releaseSlot();
+            slot = burstSlot;
+            burstSlot = null;
+          }
+          return { backup, credential: backupCredential };
+        }
       } catch {
         if (gone() || metricFinalized) return null;
+      } finally {
+        burstSlot?.release();
+        burstSlot = null;
       }
-      releaseSlot();
+      if (quota) releaseSlot();
     }
     return null;
   };
@@ -1259,7 +1360,7 @@ export async function handleCodexProxy(req, res, {
 
   req.once('aborted', () => {
     clientAborted = true;
-    finalizeMetric(acquiring ? 'client_disconnected' : 'client_aborted');
+    finalizeMetric(waitingFor ? 'client_disconnected' : 'client_aborted');
     currentUpstreamReq?.destroy();
   });
 
@@ -1363,15 +1464,18 @@ export async function handleCodexProxy(req, res, {
     // request exactly as the client sent it.
     requestMetadata.stream.write(gatePrefix.head);
   }
-  if (gatePrefix?.ended) {
+  const upload = gateTail ?? requestMetadata.stream;
+  for (const chunk of bufferedUpload) upload.write(chunk);
+  bufferedUpload.length = 0;
+  if (gatePrefix?.ended || (waited && req.readableEnded)) {
     // A body short enough, or model-less enough, that the gate read all of it.
     // The gate stops as soon as it has the model, so this is rare — but the
     // forward path must not quietly depend on that. Piping an
     // already-ended stream attaches to something that will never emit 'data'
     // or 'end' again, and the upstream request would hang until its ten-minute
     // timeout rather than fail.
-    requestMetadata.stream.end();
+    upload.end();
   } else {
-    req.pipe(gateTail ?? requestMetadata.stream);
+    req.pipe(upload);
   }
 }

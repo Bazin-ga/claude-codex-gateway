@@ -45,6 +45,7 @@ async function harness(t, options = {}) {
   const metrics = [];
   const reads = [];
   const calls = [];
+  const arrivals = [];
   const store = {
     deviceByToken: () => device,
     accountById: (id) => accounts[id],
@@ -52,6 +53,7 @@ async function harness(t, options = {}) {
     accountConcurrencySettings: () => settings,
   };
   const upstreamBaseUrl = await listen(t, (req, res) => {
+    arrivals.push(req);
     req.resume();
     req.once('end', () => {
       calls.push({ req, res, id: req.headers.authorization.slice(7) });
@@ -64,7 +66,7 @@ async function harness(t, options = {}) {
     requestMetrics: { enqueueRequest: (row) => metrics.push(row) },
     credentialReader: async ({ id }) => {
       reads.push(id);
-      return { accessToken: id, expiresAtMs: Infinity };
+      return store.readCredential?.(id) ?? { accessToken: id, expiresAtMs: Infinity };
     },
   }));
   const url = `${base}/codex-api/responses`;
@@ -77,7 +79,13 @@ async function harness(t, options = {}) {
     return calls[index];
   };
   const load = (id = 'home') => concurrency.snapshot(id);
-  return { post, url, calls, call, load, accounts, device, settings, remaining, metrics, reads, exhaustion, concurrency };
+  const hold = (accountId) => concurrency.tryAcquire({
+    accountId, deviceId: 'other', limitsFor: () => ({ limit: 1, perMinute: Infinity }),
+  });
+  return {
+    post, url, calls, call, load, accounts, device, settings, remaining, metrics, reads, exhaustion,
+    concurrency, store, hold, arrivals,
+  };
 }
 
 test('burst drains through two slots without reading queued credentials', async (t) => {
@@ -158,7 +166,7 @@ test('declared 413 and selected API-key guard 403 release their slots', async (t
   const [response] = await once(request, 'response');
   response.resume();
   assert.equal(response.statusCode, 413);
-  assert.equal(load().active, 0);
+  await until(() => load().active === 0);
   settings.balance_enabled = true;
   accounts.spare.codex_auth = 'api-key';
   accounts.spare.codex_guard = { enabled: true, threshold_percent: 10 };
@@ -270,3 +278,173 @@ test('balancing off preserves the selected account and its turn state', async (t
   chosen.res.end();
   await result;
 });
+
+for (const change of ['blocked', 'unhealthy', 'guarded', 'empty pool']) {
+  test(`queued sticky member revalidated: ${change}`, async (t) => {
+    const fixture = await harness(t, { balance_enabled: true, spill_seconds: 5 });
+    const { store, device, accounts, settings, remaining, load, reads, concurrency } = fixture;
+    const held = fixture.hold('spare');
+    concurrency.rememberSession(`${t.name}\nturn\n`, 'spare');
+    const waits = [];
+    const acquire = concurrency.acquire.bind(concurrency);
+    concurrency.acquire = (options) => {
+      waits.push(options.waitMs);
+      return acquire(options);
+    };
+    const result = fixture.post({ 'session-id': 'turn' });
+    await until(() => load('spare').waiting === 1);
+    await delay(10);
+    if (change === 'blocked') store.deviceByToken = () => ({ ...device, blocked_account_ids: ['spare'] });
+    if (change === 'unhealthy') accounts.spare = { ...accounts.spare, status: 'unhealthy' };
+    if (change === 'guarded') {
+      remaining.spare = 20;
+      accounts.spare.codex_guard = { enabled: true, threshold_percent: 40 };
+    }
+    if (change === 'empty pool') settings.accounts = {};
+    held.release();
+    const chosen = await fixture.call(0);
+    assert.equal(chosen.id, 'home');
+    assert.deepEqual(reads, ['home']);
+    assert.ok(waits[1] < waits[0]);
+    assert.equal(load('spare').active, 0);
+    chosen.res.end();
+    assert.equal((await result).status, 200);
+  });
+}
+
+for (const stage of ['preflight', 'replay']) {
+  test(`a backup blocked during ${stage} admission is skipped before credential read`, async (t) => {
+    const fixture = await harness(t);
+    const { accounts, device, store, exhaustion, reads, load } = fixture;
+    accounts.home.failover = { enabled: true, backup_account_ids: ['spare', 'guarded'] };
+    if (stage === 'preflight') exhaustion.mark('home');
+    const held = fixture.hold('spare');
+    const result = fixture.post();
+    if (stage === 'replay') quota((await fixture.call(0)).res);
+    await until(() => load('spare').waiting === 1);
+    await delay(10);
+    store.deviceByToken = () => ({ ...device, blocked_account_ids: ['spare'] });
+    held.release();
+    const chosen = await fixture.call(stage === 'preflight' ? 0 : 1);
+    assert.equal(chosen.id, 'guarded');
+    assert.ok(!reads.includes('spare'));
+    assert.equal(load('spare').active, 0);
+    chosen.res.end();
+    await result;
+  });
+}
+
+for (const outcome of ['queue_timeout', 'client_disconnected']) {
+  test(`sticky ${outcome} names the member waited for`, async (t) => {
+    const fixture = await harness(t, {
+      balance_enabled: true, spill_seconds: 5, wait_seconds: outcome === 'queue_timeout' ? 0 : 5,
+    });
+    fixture.accounts.spare.alias = 'secondary';
+    fixture.concurrency.rememberSession(`${t.name}\nturn\n`, 'spare');
+    const held = fixture.hold('spare');
+    const controller = new AbortController();
+    const result = fixture.post({ 'session-id': 'turn' }, controller.signal);
+    if (outcome === 'client_disconnected') {
+      await until(() => fixture.load('spare').waiting === 1);
+      controller.abort();
+      await assert.rejects(result, { name: 'AbortError' });
+    } else {
+      assert.equal((await result).status, 429);
+    }
+    await until(() => fixture.metrics.length === 1);
+    held.release();
+    const row = fixture.metrics[0];
+    assert.deepEqual([row.accountId, row.accountAlias, row.outcome], ['spare', 'secondary', outcome]);
+  });
+}
+
+test('both switches off preserve release 413 attribution on failback', async (t) => {
+  const { device, accounts, url, metrics } = await harness(t, { enabled: false });
+  accounts.home.failover = { enabled: true, backup_account_ids: ['spare'] };
+  device.account_id = 'spare';
+  device.account_failover = { home_account_id: 'home', account_id: 'spare' };
+  const request = http.request(url, {
+    method: 'POST', headers: { authorization: 'Bearer device', 'content-length': 40_000_000 },
+  });
+  request.end('{}');
+  const [response] = await once(request, 'response');
+  response.resume();
+  assert.equal(response.statusCode, 413);
+  assert.deepEqual(metrics.map((row) => [row.accountId, row.accountAlias, row.outcome]),
+    [['spare', 'home', 'request_too_large']]);
+});
+
+for (const failure of ['queue timeout', 'credential unavailable']) {
+  test(`quota refusal survives backup ${failure} unchanged`, async (t) => {
+    const fixture = await harness(t, { enabled: failure === 'queue timeout', wait_seconds: 0 });
+    fixture.accounts.home.failover = { enabled: true, backup_account_ids: ['spare'] };
+    const held = failure === 'queue timeout' ? fixture.hold('spare') : null;
+    fixture.store.readCredential = (id) => {
+      if (id === 'spare') throw new Error('missing');
+    };
+    const result = fixture.post();
+    const original = '{"error":{"type":"usage_limit_reached","resets_in_seconds":60,"message":"original"}}';
+    (await fixture.call(0)).res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' }).end(original);
+    const response = await result;
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '60');
+    assert.equal(response.headers.get('x-gateway-queue'), null);
+    assert.equal(await response.text(), original);
+    await until(() => fixture.metrics.length > 0);
+    assert.deepEqual(fixture.metrics.map((row) => [row.accountId, row.outcome]), [['home', 'completed']]);
+    held?.release();
+    assert.equal(fixture.load('spare').active, 0);
+  });
+}
+
+test('burst holds home through backup credential failure and forwarding the original reply', async (t) => {
+  const fixture = await harness(t);
+  fixture.accounts.home.failover = { enabled: true, backup_account_ids: ['spare'] };
+  const credential = Promise.withResolvers();
+  fixture.store.readCredential = (id) => id === 'spare' ? credential.promise : undefined;
+  const result = fixture.post();
+  (await fixture.call(0)).res.writeHead(429).end('original');
+  await until(() => fixture.reads.includes('spare'));
+  assert.equal(fixture.load().active, 1);
+  assert.equal(fixture.load('spare').active, 1);
+  const second = fixture.post();
+  await until(() => fixture.load().waiting === 1);
+  credential.reject(new Error('missing'));
+  assert.equal(await (await result).text(), 'original');
+  const next = await fixture.call(1);
+  assert.equal(next.id, 'home');
+  assert.equal(fixture.load('spare').active, 0);
+  next.res.end();
+  await second;
+});
+
+for (const complete of [false, true]) {
+  test(`paused queued upload ${complete ? 'reaches upstream only when complete' : 'aborted before admission never reaches upstream'}`, async (t) => {
+    const fixture = await harness(t);
+    const held = fixture.hold('home');
+    const request = http.request(fixture.url, {
+      method: 'POST', headers: { authorization: 'Bearer device', 'content-length': 512 * 1024 },
+    });
+    request.on('error', () => {});
+    request.write(Buffer.alloc(256 * 1024, 65));
+    await until(() => fixture.load().waiting === 1);
+    await delay(20);
+    if (!complete) request.destroy();
+    held.release();
+    if (!complete) {
+      await until(() => fixture.load().active === 0 && fixture.load().waiting === 0);
+      assert.equal(fixture.arrivals.length, 0);
+      await until(() => fixture.metrics.some((row) => row.outcome === 'client_disconnected'));
+      return;
+    }
+    await until(() => fixture.load().waiting === 0);
+    await delay(30);
+    assert.equal(fixture.arrivals.length, 0);
+    const response = once(request, 'response');
+    request.end(Buffer.alloc(256 * 1024, 66));
+    (await fixture.call(0)).res.end('ok');
+    const [reply] = await response;
+    reply.resume();
+    assert.equal(reply.statusCode, 200);
+  });
+}

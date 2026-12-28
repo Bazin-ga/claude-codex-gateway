@@ -217,7 +217,10 @@ export class AccountConcurrency {
         }
       }
       if (!winner) break;
-      winner.request.finish(this.#grant(winner.id, winner.request, now));
+      const slot = this.#grant(winner.id, winner.request, now);
+      // Callers re-check the account after any wait, however short.
+      slot.waitedMs ||= 1;
+      winner.request.finish(slot);
     }
     this.#schedule();
   }

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
-import { Transform } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { sendJson } from './http.js';
 import { deviceToken } from './device-auth.js';
 import { createRequestMetadataTee, REQUEST_METADATA_PREFIX_BYTES } from './request-metadata.js';
@@ -33,6 +33,7 @@ import {
   claudeModelFamily,
   claudeQuotaRejection,
   claudeRateLimitHeaders,
+  deviceBlocksAccount,
   quotaExhaustion,
   sendCachedRefusal,
 } from './account-failover.js';
@@ -377,7 +378,7 @@ export async function handleClaudeProxy(req, res, {
   }
 
   const token = deviceToken(req);
-  const device = token ? store.deviceByToken(token) : null;
+  let device = token ? store.deviceByToken(token) : null;
   if (!device) {
     const ip = sourceIp(req);
     if (rateLimited(authFailures, ip, AUTH_FAILURE_LIMIT)) {
@@ -552,17 +553,24 @@ export async function handleClaudeProxy(req, res, {
   const settings = inference ? settingsForRequest() : ACCOUNT_CONCURRENCY_DEFAULTS;
   const limitsFor = (id) => accountLimits(settingsForRequest(), id);
   const family = claudeModelFamily(prefixModel);
-  const homeId = device.account_failover?.home_account_id;
-  const poolHome = inference && settings.balance_enabled && homeId ? store.accountById(homeId) : account;
-  const pool = inference && poolHome ? balancePool({
-    store, device, homeAccount: poolHome, settings, exhaustion, usageSnapshotFor, family,
-  }) : [];
+  const selected = account;
+  let poolHome = selected;
+  const currentPool = (currentSettings) => {
+    if (!currentSettings.balance_enabled) return [];
+    const homeId = device.account_failover?.home_account_id ?? selected.id;
+    poolHome = store.accountById(homeId);
+    return balancePool({
+      store, device, homeAccount: poolHome, settings: currentSettings, exhaustion, usageSnapshotFor, family,
+    });
+  };
+  let pool = currentPool(settings);
   const sessionId = req.headers['x-claude-code-session-id'];
-  const sessionKey = pool.length && sessionId
+  let sessionKey = pool.length && sessionId
     ? `${device.id}\n${sessionId}\n${req.headers['x-claude-code-agent-id'] ?? ''}` : null;
   const controller = new AbortController();
   let slot = null;
-  let acquiring = false;
+  let waitingFor = null;
+  let waitedForAdmission = false;
   let drainingQueuedUpload = false;
   const releaseSlot = () => {
     slot?.release();
@@ -583,22 +591,27 @@ export async function handleClaudeProxy(req, res, {
       return;
     }
   }
-  const acquire = async (accountIds, preferredId = null) => {
-    acquiring = true;
+  const waitBudget = settings.wait_seconds * 1000;
+  const acquire = async (accountIds, preferredId = null, waitMs = waitBudget) => {
+    const target = accountIds.includes(preferredId) ? preferredId : accountIds[0];
+    waitingFor = target === account.id ? account : store.accountById(target) ?? { id: target, alias: 'unavailable' };
     try {
       const result = await concurrency.acquire({
         accountIds, preferredId, deviceId: device.id, limitsFor,
-        waitMs: settings.wait_seconds * 1000, maxWaiting: settings.max_waiting,
+        waitMs, maxWaiting: settings.max_waiting,
         spillMs: settings.spill_seconds * 1000, signal: controller.signal,
       });
-      if (result.ok) slot = result;
+      if (result.ok) {
+        slot = result;
+        waitedForAdmission ||= result.waitedMs > 0;
+      }
       if (stopped()) releaseSlot();
       if (result.waitedMs >= 1000) log('claude_proxy_queued', {
-        account_id: result.accountId ?? accountIds[0], device_id: device.id, waited_ms: result.waitedMs,
+        account_id: result.accountId ?? target, device_id: device.id, waited_ms: result.waitedMs,
       });
       return result;
     } finally {
-      acquiring = false;
+      waitingFor = null;
     }
   };
   const refuseQueue = (result, id) => {
@@ -611,22 +624,48 @@ export async function handleClaudeProxy(req, res, {
       ...(!req.readableEnded ? { Connection: 'close' } : {}),
     });
   };
-  const admitted = (result, id) => {
+  const admitted = (result, target) => {
+    const attribution = { accountId: target.id, accountAlias: target.alias };
     if (stopped() || result.code === 'aborted') {
       releaseSlot();
-      recordRejected(null, 'client_disconnected');
+      recordRejected(null, 'client_disconnected', attribution);
       return false;
     }
     if (result.ok) return true;
-    recordRejected(429, result.code);
-    refuseQueue(result, id);
+    recordRejected(429, result.code, attribution);
+    refuseQueue(result, target.id);
     return false;
   };
-  if (pool.length) {
+  const refreshDevice = () => {
+    const fresh = store.deviceByToken(token);
+    if (!fresh || fresh.id !== device.id) return false;
+    device = fresh;
+    return true;
+  };
+  const unavailable = () => {
+    releaseSlot();
+    recordRejected(403);
+    sendJson(res, 403, { type: 'error', error: { type: 'permission_error', message: 'account unavailable' } });
+  };
+  const deadline = Date.now() + waitBudget;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  while (pool.length) {
     const ids = pool.map((candidate) => candidate.id);
-    const result = await acquire(ids, sessionKey ? concurrency.sessionAccount(sessionKey) : null);
-    if (!admitted(result, ids[0])) return;
-    account = pool.find((candidate) => candidate.id === slot.accountId);
+    const preferred = sessionKey ? concurrency.sessionAccount(sessionKey) : null;
+    const target = pool.find((member) => member.id === preferred) ?? pool[0];
+    const result = await acquire(ids, preferred, remaining());
+    if (!admitted(result, target)) return;
+    if (result.waitedMs > 0) {
+      if (!refreshDevice()) return unavailable();
+      pool = currentPool(settingsForRequest());
+    }
+    const member = pool.find((candidate) => candidate.id === slot.accountId);
+    if (member) {
+      account = member;
+      break;
+    }
+    releaseSlot();
+    if (!pool.length) sessionKey = null;
   }
   // Quota failover: possibly back home, possibly straight to a backup. See
   // beginFailover for the rules.
@@ -661,10 +700,29 @@ export async function handleClaudeProxy(req, res, {
     sendCachedRefusal(res, failover.refusal);
     return;
   }
-  if (inference && slot?.accountId !== account.id) {
+  while (inference && slot?.accountId !== account.id) {
     releaseSlot();
-    const result = await acquire([account.id]);
-    if (!admitted(result, account.id)) return;
+    const result = await acquire([account.id], null, remaining());
+    if (!admitted(result, account)) return;
+    if (!waitedForAdmission) break;
+    if (!refreshDevice()) return unavailable();
+    const eligible = failover.revalidate(account, { device });
+    if (eligible) {
+      account = eligible;
+      break;
+    }
+    const backup = failover.nextBackup({ allowLastResort: false });
+    if (!backup) {
+      // Nothing better to offer: the account answers for itself, as it would
+      // for a request that never had to wait. Only a hard no is refused here.
+      const own = store.accountById(account.id);
+      if (!own || own.status === 'disabled' || deviceBlocksAccount(device, own.id)) return unavailable();
+      account = own;
+      break;
+    }
+    releaseSlot();
+    failover.moveTo(backup);
+    account = backup;
   }
 
   let credential;
@@ -843,6 +901,7 @@ export async function handleClaudeProxy(req, res, {
         code: error?.code ?? error?.name ?? 'unknown',
       });
     }
+    const attributed = outcome === 'client_disconnected' && waitingFor ? waitingFor : account;
     const metricRow = {
       startedAtMs,
       method: req.method ?? 'UNKNOWN',
@@ -850,8 +909,8 @@ export async function handleClaudeProxy(req, res, {
       deviceId: device.id,
       machineId: device.machine_id ?? null,
       memberLabel: device.member_label,
-      accountId: account.id,
-      accountAlias: account.alias,
+      accountId: attributed.id,
+      accountAlias: attributed.alias,
       model: gateRecordedModel ?? metadata.model ?? null,
       stream: typeof metadata.stream === 'boolean' ? metadata.stream : null,
       statusCode: Number.isInteger(statusCode) ? statusCode : null,
@@ -946,6 +1005,15 @@ export async function handleClaudeProxy(req, res, {
       return null;
     }
   };
+  const afterQueuedUpload = (send) => {
+    drainingQueuedUpload = true;
+    bodyFinishedWaiters.push(() => setTimeout(() => {
+      if (stopped() || metricFinalized || pendingOutcome || !req.complete) return;
+      drainingQueuedUpload = false;
+      send();
+    }, 1));
+    bodyAccumulator.resume();
+  };
   const sendUpstream = (bodyBuffer) => {
     if (clientAborted || metricFinalized) return undefined;
     attemptsUsed += 1;
@@ -995,35 +1063,37 @@ export async function handleClaudeProxy(req, res, {
             ? failover.nextBackup({ family })
             : null;
           if (candidate) {
-            failoversUsed += 1;
-            superseded = true;
             const exhausted = account;
-            recordFailedOverAttempt(exhausted, status);
+            activeUpstreamRes = upstreamRes;
             upstreamRes.once('error', () => {});
-            upstreamRes.resume();
-            if (!requestBodyFinished) {
-              req.pause();
-              bodyAccumulator.unpipe(upstreamReq);
-              upstreamReq.destroy();
-              currentUpstreamReq = null;
-            }
+            if (!requestBodyFinished) req.pause();
             const switchAccount = async () => {
+              const deadline = Date.now() + waitBudget;
+              let waited = false;
               for (let backup = candidate; backup; backup = failover.nextBackup({ family })) {
                 releaseSlot();
                 if (inference) {
-                  const result = await acquire([backup.id]);
+                  const result = await acquire([backup.id], null, Math.max(0, deadline - Date.now()));
                   if (stopped() || metricFinalized || pendingOutcome || result.code === 'aborted') {
                     releaseSlot();
                     return;
                   }
-                  if (!result.ok) {
-                    pendingOutcome = result.code;
-                    refuseQueue(result, backup.id);
-                    return;
+                  if (!result.ok) break;
+                  waited ||= result.waitedMs > 0;
+                  if (waited) {
+                    if (!refreshDevice()) break;
+                    const eligible = failover.revalidate(backup, { device, family });
+                    if (!eligible) continue;
+                    backup = eligible;
                   }
                 }
                 const token = backupToken(backup);
                 if (!token) continue;
+                failoversUsed += 1;
+                superseded = true;
+                recordFailedOverAttempt(exhausted, status);
+                activeUpstreamRes = null;
+                upstreamRes.resume();
                 const resetsAtMs = entry?.until ?? rejection.resetsAtMs;
                 log('claude_proxy_quota_failover', {
                   stage: 'response',
@@ -1041,13 +1111,26 @@ export async function handleClaudeProxy(req, res, {
                 const replay = () => sendUpstream(Buffer.concat(bodyChunks));
                 if (requestBodyFinished) replay();
                 else {
-                  bodyFinishedWaiters.push(replay);
-                  bodyAccumulator.resume();
+                  bodyAccumulator.unpipe(upstreamReq);
+                  upstreamReq.destroy();
+                  currentUpstreamReq = null;
+                  if (waited) afterQueuedUpload(replay);
+                  else {
+                    bodyFinishedWaiters.push(replay);
+                    bodyAccumulator.resume();
+                  }
                   if (!req.readableEnded) req.resume();
                 }
                 return;
               }
-              sendJson(res, 429, JSON.parse(CLAUDE_REFUSAL_BODY), { ...replayHeaders, connection: 'close' });
+              releaseSlot();
+              if (upstreamRes.destroyed && !upstreamRes.complete) {
+                pendingOutcome = 'upstream_error_before_headers';
+                sendJson(res, 502, { type: 'error', error: { type: 'api_error', message: 'gateway upstream failure' } });
+                return;
+              }
+              if (!requestBodyFinished) req.resume();
+              forwardResponse(upstreamRes, status, family);
             };
             switchAccount().catch((error) => res.destroy(error));
             return;
@@ -1066,16 +1149,16 @@ export async function handleClaudeProxy(req, res, {
           && !clientAborted
           && failoversUsed < MAX_FAILOVERS) {
           for (let backup = failover.nextBackup({ family }); backup; backup = failover.nextBackup({ family })) {
-            releaseSlot();
-            if (inference) {
-              slot = concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor });
-              if (!slot) continue;
-            }
+            const nextSlot = inference
+              ? concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor }) : null;
+            if (inference && !nextSlot) continue;
             const token = backupToken(backup);
             if (!token) {
-              releaseSlot();
+              nextSlot?.release();
               continue;
             }
+            releaseSlot();
+            slot = nextSlot;
             failoversUsed += 1;
             superseded = true;
             const limited = account;
@@ -1117,123 +1200,162 @@ export async function handleClaudeProxy(req, res, {
             status,
             attempt: attemptsUsed,
           });
-          upstreamRes.resume();
-          upstreamRes.once('error', () => {});
-          upstreamRes.once('end', () => {
-            if (clientAborted || metricFinalized) return;
+          superseded = true;
+          activeUpstreamRes = upstreamRes;
+          let settled = false;
+          const retry = () => {
+            if (settled) return;
+            settled = true;
+            activeUpstreamRes = null;
+            if (stopped() || clientAborted || metricFinalized) return;
             retryTimer = setTimeout(() => {
               retryTimer = null;
               sendUpstream(bodyBuffer ?? Buffer.concat(bodyChunks));
             }, nextRetryDelayMs(upstreamRes.headers['retry-after']));
             if (typeof retryTimer.unref === 'function') retryTimer.unref();
-          });
+          };
+          for (const event of ['end', 'aborted', 'error', 'close']) upstreamRes.once(event, retry);
+          upstreamRes.resume();
           return;
         }
 
-        attemptSettled = true;
-        activeUpstreamRes = upstreamRes;
-        if (status >= 200 && status < 300) {
-          if (sessionKey) concurrency.rememberSession(sessionKey, account.id);
-          exhaustion.succeeded(account.id, Date.now(), { family });
-          failover.recordMove();
+        if (RETRYABLE_UPSTREAM_STATUS.has(status)) {
+          activeUpstreamRes = upstreamRes;
+          const chunks = [];
+          let bytes = 0;
+          let settled = false;
+          const settle = () => {
+            if (settled || stopped() || metricFinalized || pendingOutcome) return;
+            settled = true;
+            if (!upstreamRes.complete) {
+              pendingOutcome = 'upstream_error_before_headers';
+              sendJson(res, 502, { type: 'error', error: { type: 'api_error', message: 'gateway upstream failure' } });
+              return;
+            }
+            forwardResponse(upstreamRes, status, family, Readable.from(chunks));
+          };
+          for (const event of ['end', 'aborted', 'error', 'close']) upstreamRes.once(event, settle);
+          const collect = (chunk) => {
+            bytes += chunk.length;
+            chunks.push(chunk);
+            if (bytes <= 1024 * 1024) return;
+            settled = true;
+            upstreamRes.pause();
+            upstreamRes.off('data', collect);
+            upstreamRes.unshift(Buffer.concat(chunks));
+            forwardResponse(upstreamRes, status, family);
+          };
+          upstreamRes.on('data', collect);
+          return;
         }
-        upstreamTtfbMs = Math.max(0, Math.round(performance.now() - startedAtMonotonic));
-        upstreamStatus = status;
-        const requestId = upstreamRes.headers['request-id'] ?? upstreamRes.headers['x-request-id'];
-        upstreamRequestId = typeof requestId === 'string' ? requestId : null;
-        res.writeHead(status, {
-          ...responseHeaders(upstreamRes.headers),
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        });
-        const responseFormat = upstreamPath === '/v1/messages' && status >= 200 && status < 400
-          ? responseUsageFormat(upstreamRes.headers['content-type'])
-          : null;
-        const observers = [];
-        if (responseFormat && requestMetrics?.enqueueRequest) {
-          try {
-            observers.push(usageObserver(responseUsageParserFactory({ format: responseFormat })));
-          } catch (error) {
-            log('response_usage_parser_init_failed', {
-              account_id: account.id,
-              device_id: device.id,
-              code: error?.code ?? error?.name ?? 'unknown',
-            });
-          }
-        }
-        if (responseFormat && typeof requestMetrics?.enqueueCompletion === 'function') {
-          try {
-            observers.push(responseContentAssemblerFactory({ format: responseFormat }));
-          } catch (error) {
-            log('response_content_parser_init_failed', {
-              account_id: account.id,
-              device_id: device.id,
-              code: error?.code ?? error?.name ?? 'unknown',
-            });
-          }
-        }
-        const observer = observers.length
-          ? createCompositeResponseObserver(observers)
-          : null;
-        responseUsageFinished = false;
+        forwardResponse(upstreamRes, status, family);
+      },
+    );
+
+    function forwardResponse(upstreamRes, status, family, source = upstreamRes) {
+      attemptSettled = true;
+      activeUpstreamRes = source;
+      if (status >= 200 && status < 300) {
+        if (sessionKey) concurrency.rememberSession(sessionKey, account.id);
+        exhaustion.succeeded(account.id, Date.now(), { family });
+        failover.recordMove();
+      }
+      upstreamTtfbMs = Math.max(0, Math.round(performance.now() - startedAtMonotonic));
+      upstreamStatus = status;
+      const requestId = upstreamRes.headers['request-id'] ?? upstreamRes.headers['x-request-id'];
+      upstreamRequestId = typeof requestId === 'string' ? requestId : null;
+      res.writeHead(status, {
+        ...responseHeaders(upstreamRes.headers),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      const responseFormat = upstreamPath === '/v1/messages' && status >= 200 && status < 400
+        ? responseUsageFormat(upstreamRes.headers['content-type'])
+        : null;
+      const observers = [];
+      if (responseFormat && requestMetrics?.enqueueRequest) {
         try {
-          responseObservation = responseObservationFactory({
-            contentEncoding: upstreamRes.headers['content-encoding'],
-            observer,
-          });
+          observers.push(usageObserver(responseUsageParserFactory({ format: responseFormat })));
         } catch (error) {
-          log('response_observation_init_failed', {
+          log('response_usage_parser_init_failed', {
             account_id: account.id,
             device_id: device.id,
             code: error?.code ?? error?.name ?? 'unknown',
           });
-          responseObservation = createResponseObservationTee();
         }
-        Promise.resolve(responseObservation.done).then(
-          () => {
-            responseUsageFinished = true;
-            finalizeCompletedWhenReady();
-          },
-          () => {
-            responseUsageFinished = true;
-            finalizeCompletedWhenReady();
-          },
-        );
-        upstreamRes.pipe(responseObservation.stream).pipe(res);
-        upstreamRes.on('end', () => {
-          upstreamEnded = true;
-          store.markDeviceSeen(device.id).catch(() => {});
-          if (status >= 200 && status < 400) {
-            store.updateAccountHealth(account.id, { success: true }).catch(() => {});
-          } else if (status === 401 || status === 403) {
-            store.updateAccountHealth(account.id, {
-              success: false,
-              error: `upstream authentication failed (${status})`,
-            }).catch(() => {});
-          }
-        });
-
-        const failResponse = (error) => {
-          if (upstreamEnded || clientAborted || metricFinalized
-            || pendingOutcome === 'upstream_error_after_headers') return;
-          pendingOutcome = 'upstream_error_after_headers';
-          log('claude_proxy_failed', {
+      }
+      if (responseFormat && typeof requestMetrics?.enqueueCompletion === 'function') {
+        try {
+          observers.push(responseContentAssemblerFactory({ format: responseFormat }));
+        } catch (error) {
+          log('response_content_parser_init_failed', {
             account_id: account.id,
             device_id: device.id,
-            code: error?.code ?? error?.name ?? 'upstream_response_incomplete',
-            duration_ms: Math.max(0, Math.round(performance.now() - startedAtMonotonic)),
+            code: error?.code ?? error?.name ?? 'unknown',
           });
-          if (!res.destroyed) res.destroy(error instanceof Error ? error : undefined);
-        };
-        upstreamRes.once('aborted', () => failResponse(new Error('upstream response aborted')));
-        upstreamRes.once('error', failResponse);
-        upstreamRes.once('close', () => {
-          if (!upstreamEnded && !upstreamRes.complete) {
-            failResponse(new Error('upstream response closed before completion'));
-          }
+        }
+      }
+      const observer = observers.length
+        ? createCompositeResponseObserver(observers)
+        : null;
+      responseUsageFinished = false;
+      try {
+        responseObservation = responseObservationFactory({
+          contentEncoding: upstreamRes.headers['content-encoding'],
+          observer,
         });
-      },
-    );
+      } catch (error) {
+        log('response_observation_init_failed', {
+          account_id: account.id,
+          device_id: device.id,
+          code: error?.code ?? error?.name ?? 'unknown',
+        });
+        responseObservation = createResponseObservationTee();
+      }
+      Promise.resolve(responseObservation.done).then(
+        () => {
+          responseUsageFinished = true;
+          finalizeCompletedWhenReady();
+        },
+        () => {
+          responseUsageFinished = true;
+          finalizeCompletedWhenReady();
+        },
+      );
+      source.pipe(responseObservation.stream).pipe(res);
+      source.on('end', () => {
+        upstreamEnded = true;
+        store.markDeviceSeen(device.id).catch(() => {});
+        if (status >= 200 && status < 400) {
+          store.updateAccountHealth(account.id, { success: true }).catch(() => {});
+        } else if (status === 401 || status === 403) {
+          store.updateAccountHealth(account.id, {
+            success: false,
+            error: `upstream authentication failed (${status})`,
+          }).catch(() => {});
+        }
+      });
+
+      const failResponse = (error) => {
+        if (upstreamEnded || clientAborted || metricFinalized
+          || pendingOutcome === 'upstream_error_after_headers') return;
+        pendingOutcome = 'upstream_error_after_headers';
+        log('claude_proxy_failed', {
+          account_id: account.id,
+          device_id: device.id,
+          code: error?.code ?? error?.name ?? 'upstream_response_incomplete',
+          duration_ms: Math.max(0, Math.round(performance.now() - startedAtMonotonic)),
+        });
+        if (!res.destroyed) res.destroy(error instanceof Error ? error : undefined);
+      };
+      source.once('aborted', () => failResponse(new Error('upstream response aborted')));
+      source.once('error', failResponse);
+      source.once('close', () => {
+        if (!upstreamEnded && !upstreamRes.complete) {
+          failResponse(new Error('upstream response closed before completion'));
+        }
+      });
+    }
 
     currentUpstreamReq = upstreamReq;
     upstreamReq.on('timeout', () => upstreamReq.destroy(new Error('upstream request timed out')));
@@ -1298,7 +1420,7 @@ export async function handleClaudeProxy(req, res, {
   });
   res.once('close', () => {
     if (res.writableFinished || metricFinalized) return;
-    if (!pendingOutcome) pendingOutcome = acquiring || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
+    if (!pendingOutcome) pendingOutcome = waitingFor || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
     if (pendingOutcome === 'client_aborted') clientAborted = true;
     cancelPendingRetry();
     finalizeMetric(pendingOutcome, upstreamStatus);
@@ -1308,7 +1430,7 @@ export async function handleClaudeProxy(req, res, {
   req.once('aborted', () => {
     if (metricFinalized) return;
     clientAborted = true;
-    pendingOutcome = acquiring || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
+    pendingOutcome = waitingFor || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
     cancelPendingRetry();
     finalizeMetric(pendingOutcome, upstreamStatus);
     if (currentUpstreamReq && !currentUpstreamReq.destroyed) currentUpstreamReq.destroy();
@@ -1351,14 +1473,8 @@ export async function handleClaudeProxy(req, res, {
   // is taken in first, and only one that arrives complete from a client still
   // connected goes upstream. (An interim 1xx answer would reveal the close
   // sooner, but nginx relays it as the final response.)
-  if (slot?.waitedMs > 0 && req.socket?.isPaused()) {
-    drainingQueuedUpload = true;
-    bodyFinishedWaiters.push(() => setTimeout(() => {
-      if (stopped() || metricFinalized || pendingOutcome) return;
-      drainingQueuedUpload = false;
-      sendUpstream(Buffer.concat(bodyChunks));
-    }, 1));
-    bodyAccumulator.resume();
+  if (waitedForAdmission && req.socket?.isPaused()) {
+    afterQueuedUpload(() => sendUpstream(Buffer.concat(bodyChunks)));
   } else {
     bodyAccumulator.pipe(sendUpstream(null));
   }

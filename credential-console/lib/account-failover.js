@@ -572,6 +572,7 @@ export function chooseFailoverAccount({
     const candidate = store.accountById(id);
     if (!candidate || candidate.provider !== homeAccount.provider) continue;
     if (!['healthy', 'stored'].includes(candidate.status)) continue;
+    if (pool && candidate.expires_at && Date.parse(candidate.expires_at) <= now) continue;
     if (typeof store.failoverCandidateProblem === 'function'
       && store.failoverCandidateProblem(candidate)) continue;
     if (!acceptCandidate(candidate)) continue;
@@ -805,6 +806,13 @@ export function beginFailover({
     // made the device's own: one made because a single model's allowance ran
     // out leaves every other model on the account the device is on.
     accountWide: false,
+    revalidate(candidate, { device: currentDevice = device, family: requestFamily = family } = {}) {
+      return chooseFailoverAccount({
+        store, homeAccount, pool: [candidate], family: requestFamily, exhaustion,
+        usageSnapshotFor: snapshot, exhaustedBy, allowLastResort: false, now: now(),
+        acceptCandidate: (member) => !deviceBlocksAccount(currentDevice, member.id) && callerAccepts(member),
+      });
+    },
     nextBackup({ allowLastResort = true, family: requestFamily = family } = {}) {
       if (!enabled) return null;
       const pick = (options) => chooseFailoverAccount({
