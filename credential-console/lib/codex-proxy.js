@@ -95,6 +95,12 @@ const ALLOWED_REQUESTS = new Map([
 ]);
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+const largeRequestDevices = new Set(
+  (process.env.CREDENTIAL_CONSOLE_CODEX_LARGE_REQUEST_DEVICES ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean),
+);
 const UPSTREAM_TIMEOUT_MS = 10 * 60_000;
 
 /** OpenAI-shaped, because that is what a Codex client knows how to read. */
@@ -590,7 +596,10 @@ export async function handleCodexProxy(req, res, {
   res.once('close', releaseConcurrency);
 
   const declaredLength = Number(req.headers['content-length'] ?? 0);
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
+  const maxRequestBytes = inferenceRequest && largeRequestDevices.has(device.id)
+    ? null
+    : MAX_REQUEST_BYTES;
+  if (maxRequestBytes !== null && Number.isFinite(declaredLength) && declaredLength > maxRequestBytes) {
     recordRejected(413, 'request_too_large');
     res.once('finish', () => {
       if (!req.destroyed) req.destroy();
@@ -669,7 +678,7 @@ export async function handleCodexProxy(req, res, {
   // Piping does not tell the tee that its source died; without this an aborted
   // upload keeps its share of the shared pool forever.
   requestMetadata.trackSource(req);
-  const requestLimit = passthroughCounter({ maxBytes: MAX_REQUEST_BYTES });
+  const requestLimit = passthroughCounter({ maxBytes: maxRequestBytes });
 
   let responseObservation = null;
   let observationFinished = true;
@@ -779,7 +788,11 @@ export async function handleCodexProxy(req, res, {
   const bodyChunks = [];
   const bodyFinishedWaiters = [];
   let bodyCopyFinished = false;
-  const bodyCopy = failover?.enabled
+  // Stream large uploads without holding a second copy for quota failover.
+  // A chunked upload on a large-body device has no known upper bound below 32 MiB.
+  const canBufferForReplay = maxRequestBytes === MAX_REQUEST_BYTES
+    || (req.headers['content-length'] !== undefined && declaredLength <= MAX_REQUEST_BYTES);
+  const bodyCopy = failover?.enabled && canBufferForReplay
     ? new Transform({
       transform(chunk, encoding, callback) {
         bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -1042,7 +1055,7 @@ export async function handleCodexProxy(req, res, {
               ...rejection,
               reply: { headers: responseHeaders(upstreamRes.headers), body },
             }, now());
-            const found = failover?.enabled && failoversUsed < MAX_FAILOVERS
+            const found = bodyCopy && failoversUsed < MAX_FAILOVERS
               ? await nextBackupWithCredential()
               : null;
             if (clientAborted || metricFinalized) return;
