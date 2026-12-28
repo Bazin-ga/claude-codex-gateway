@@ -547,6 +547,7 @@ export function deviceBlocksAccount(device, accountId) {
 export function chooseFailoverAccount({
   store,
   homeAccount,
+  pool = null,
   exclude = [],
   exhaustion = quotaExhaustion,
   usageSnapshotFor = () => null,
@@ -559,15 +560,15 @@ export function chooseFailoverAccount({
   now = Date.now(),
 }) {
   const policy = normalizeAccountFailover(homeAccount?.failover);
-  if (!policy.enabled) return null;
+  if (!pool && !policy.enabled) return null;
   // Accounts only the usage reading shows as used up, in chain order: tried
   // when nothing else is left, because the reading can be an hour old and a
   // Codex account past its included quota may still answer on credits. One the
   // upstream itself refused is never among them: it is skipped until it resets
   // or is seen to recover.
   const lastResort = [];
-  for (const id of policy.backup_account_ids) {
-    if (id === homeAccount.id || exclude.includes(id)) continue;
+  for (const id of pool ? pool.map((member) => member.id) : policy.backup_account_ids) {
+    if ((!pool && id === homeAccount.id) || exclude.includes(id)) continue;
     const candidate = store.accountById(id);
     if (!candidate || candidate.provider !== homeAccount.provider) continue;
     if (!['healthy', 'stored'].includes(candidate.status)) continue;
@@ -659,6 +660,8 @@ export function beginFailover({
   store,
   device,
   account,
+  pool = null,
+  poolHome = account,
   exhaustion = quotaExhaustion,
   usageSnapshotFor = () => null,
   exhaustedBy = usageShowsExhausted,
@@ -681,13 +684,14 @@ export function beginFailover({
   // home account's chain says and however few other backups are left.
   const acceptCandidate = (candidate) => !deviceBlocksAccount(device, candidate.id)
     && callerAccepts(candidate);
-  const marker = device.account_failover;
+  const pooled = Boolean(pool?.length);
+  const marker = pooled ? null : device.account_failover;
   const markerHome = marker && marker.account_id === account.id
     && !deviceBlocksAccount(device, marker.home_account_id)
     ? store.accountById(marker.home_account_id)
     : null;
-  const homeAccount = markerHome?.provider === account.provider ? markerHome : account;
-  const enabled = normalizeAccountFailover(homeAccount.failover).enabled;
+  const homeAccount = pooled ? poolHome : (markerHome?.provider === account.provider ? markerHome : account);
+  const enabled = pooled || normalizeAccountFailover(homeAccount.failover).enabled;
   const snapshot = (id) => {
     try {
       return usageSnapshotFor(id);
@@ -709,7 +713,7 @@ export function beginFailover({
   } catch {
     expiringSettings = normalizeExpiringQuota(null);
   }
-  const expiringOn = enabled && expiringSettings.enabled;
+  const expiringOn = !pooled && enabled && expiringSettings.enabled;
   const expiringStatus = (candidate) => {
     let reading = null;
     try {
@@ -817,7 +821,8 @@ export function beginFailover({
       });
       // A backup whose week is about to reset unused goes first; the chain's
       // own order decides among the rest.
-      const backup = (expiringOn
+      const member = pooled ? pick({ pool, allowLastResort: false }) : null;
+      const backup = member ?? (expiringOn
         ? pick({ allowLastResort: false, acceptCandidate: expiringTarget })
         : null) ?? pick({ allowLastResort });
       if (backup) tried.push(backup.id);
@@ -835,7 +840,7 @@ export function beginFailover({
      * the answer is already on its way to the client.
      */
     recordMove() {
-      if (state.recorded || !state.failedOverFrom || !state.accountWide
+      if (pooled || state.recorded || !state.failedOverFrom || !state.accountWide
         || deviceSelectedId === state.account.id) return;
       state.recorded = true;
       const expiringMove = state.expiringMove?.accountId === state.account.id ? state.expiringMove : null;

@@ -669,6 +669,21 @@ handle is already where it is being asked to go, so a repeated submission writes
 records nothing; a row carrying a *different* handle is refused outright rather than
 reassigned. There is no un-merge — revoke the credential instead.
 
+## Concurrency and load balancing
+
+Administration shows running and waiting requests, starts in the last minute and the past
+hour’s peak for each Claude and Codex account. Counts are local to the gateway process.
+Limits and load balancing are off by default and can be enabled independently.
+
+With limits on, each account defaults to 12 simultaneous requests and unlimited starts
+per rolling minute (0). Blank account limits inherit the defaults. Up to 200 requests
+can wait across the gateway for up to 120 seconds by default. A full queue or an expired
+wait returns HTTP 429 with `Retry-After`.
+
+Only devices whose own account is in the pool participate in balancing. A session waits
+10 seconds by default for its previous account before trying another eligible account
+from the same provider. Device blocks still apply.
+
 ## Server-side account switching
 
 Every active Claude credential row has its own account selector. The CSRF-protected console action

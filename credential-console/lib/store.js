@@ -26,6 +26,9 @@ import {
   deviceBlocksAccount,
 } from './account-failover.js';
 import { normalizeExpiringQuota, parseExpiringQuotaInput } from './expiring-quota.js';
+import {
+  normalizeAccountConcurrency, parseAccountConcurrencyInput, parseAccountConcurrencyAccountInput,
+} from './account-concurrency.js';
 import { CODEX_API_KEY_AUTH, isCodexApiKeyAccount } from './codex-api-key.js';
 import { normalizeRelay, RELAY_MAX_ALLOWED_MODELS, relayBaseUrl, relayModelName } from './relay.js';
 import { normalizeBedrockModelPin } from './bedrock-models.js';
@@ -1241,6 +1244,7 @@ export class CredentialStore {
           });
         }
         this.state.accounts = this.state.accounts.filter((entry) => entry.id !== id);
+        delete this.state.account_concurrency?.accounts?.[id];
         // Half-finished authorization sessions and unredeemed enrollment links for a
         // deleted account are unusable; leaving them would let a stale link resolve
         // against a missing row.
@@ -1598,6 +1602,43 @@ export class CredentialStore {
    */
   expiringQuotaSettings() {
     return normalizeExpiringQuota(this.state.expiring_quota);
+  }
+
+  accountConcurrencySettings() {
+    return normalizeAccountConcurrency(this.state.account_concurrency);
+  }
+
+  async setAccountConcurrency({ actor = null, ...input }) {
+    return this.serialized(async () => {
+      const parsed = parseAccountConcurrencyInput(input);
+      const previous = this.accountConcurrencySettings();
+      this.state.account_concurrency = {
+        ...previous, ...parsed, updated_at: nowIso(), updated_by: auditActor(actor),
+      };
+      this.audit('account_concurrency_updated', {
+        ...parsed, previous_enabled: previous.enabled, actor: this.state.account_concurrency.updated_by,
+      });
+      await this.persist();
+      return this.accountConcurrencySettings();
+    });
+  }
+
+  async setAccountConcurrencyAccount(accountId, { limit, perMinute, balanced, actor = null }) {
+    return this.serialized(async () => {
+      const account = this.accountById(accountId);
+      if (!['claude', 'codex'].includes(account?.provider)) throw new Error('Claude or Codex account not found (未找到 Claude 或 Codex 账号)');
+      const parsed = parseAccountConcurrencyAccountInput({ limit, per_minute: perMinute, balanced });
+      const previous = this.accountConcurrencySettings();
+      this.state.account_concurrency = {
+        ...previous, accounts: { ...previous.accounts, [accountId]: parsed },
+        updated_at: nowIso(), updated_by: auditActor(actor),
+      };
+      this.audit('account_concurrency_account_updated', {
+        account_id: accountId, ...parsed, actor: this.state.account_concurrency.updated_by,
+      });
+      await this.persist();
+      return this.accountConcurrencySettings();
+    });
   }
 
   /** Change the expiring-quota settings from the console's form. */

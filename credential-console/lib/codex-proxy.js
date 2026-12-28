@@ -35,6 +35,13 @@ import {
   modelBlockMessage,
 } from './model-block-rules.js';
 import { codexQuotaSignal as defaultQuotaSignal } from './codex-quota-signal.js';
+import {
+  ACCOUNT_CONCURRENCY_DEFAULTS,
+  accountConcurrency,
+  accountLimits,
+  balancePool,
+  queueRefusal,
+} from './account-concurrency.js';
 import { API_KEY_GUARD_MESSAGE, isCodexApiKeyAccount, OPENAI_API_BASE_URL } from './codex-api-key.js';
 import {
   beginFailover,
@@ -220,6 +227,7 @@ export async function handleCodexProxy(req, res, {
   quotaSignal = defaultQuotaSignal,
   usageSnapshotFor = () => null,
   exhaustion = quotaExhaustion,
+  concurrency = accountConcurrency,
   now = Date.now,
   relay = null,
 }) {
@@ -314,7 +322,25 @@ export async function handleCodexProxy(req, res, {
     });
     return;
   }
-  const inferenceRequest = upstreamPath === '/responses';
+  const inferenceRequest = req.method === 'POST';
+  const controller = new AbortController();
+  let slot = null;
+  let acquiring = false;
+  const releaseSlot = () => {
+    const held = slot;
+    slot = null;
+    held?.release();
+  };
+  const stop = () => {
+    controller.abort();
+    releaseSlot();
+  };
+  const gone = () => controller.signal.aborted || res.destroyed || req.aborted || res.writableEnded;
+  if (inferenceRequest) {
+    req.once('aborted', stop);
+    res.once('close', stop);
+    res.once('finish', stop);
+  }
 
   // A turn naming an allowed third-party model goes to that platform instead
   // of to this account; any other turn carries on, with the bytes read to find
@@ -323,6 +349,7 @@ export async function handleCodexProxy(req, res, {
   if (relay && inferenceRequest) {
     const relayed = await relay.intercept(req, res, { device, kind: 'responses', path: upstreamPath });
     if (relayed.handled) return;
+    if (gone()) return recordRejected(null, 'client_disconnected');
     relayPrefix = relayed.prefix;
   }
 
@@ -332,27 +359,78 @@ export async function handleCodexProxy(req, res, {
   // included quota is left and its low-quota guard is not biting — the body is
   // judged against the home account's gate, not the backup's.
   const mergedUsage = (id) => quotaSignal.merge(id, usageSnapshotFor(id));
-  const failover = inferenceRequest
-    ? beginFailover({
-      store,
-      device,
-      account,
-      exhaustion,
-      usageSnapshotFor: mergedUsage,
-      exhaustedBy: (snapshot, at) => includedQuotaExhaustion(snapshot, at) !== null,
-      acceptCandidate: (candidate) => {
-        const candidateGuard = normalizeCodexGuard(candidate.codex_guard);
-        return !(candidateGuard.enabled && guardRestricts(
-          candidateGuard,
-          quotaSignal.weeklyRemainingPercent(candidate.id, usageSnapshotFor(candidate.id)),
-        ));
-      },
-      log,
-      logPrefix: 'codex_proxy',
-      now,
-    })
-    : null;
-  if (failover) account = failover.account;
+  const acceptCandidate = (candidate) => {
+    const candidateGuard = normalizeCodexGuard(candidate.codex_guard);
+    return !(candidateGuard.enabled && guardRestricts(
+      candidateGuard,
+      quotaSignal.weeklyRemainingPercent(candidate.id, usageSnapshotFor(candidate.id)),
+    ));
+  };
+  const selection = {
+    store, device, exhaustion, usageSnapshotFor: mergedUsage, acceptCandidate,
+    exhaustedBy: (snapshot, at) => includedQuotaExhaustion(snapshot, at) !== null,
+  };
+  const settingsForRequest = () => store.accountConcurrencySettings?.() ?? ACCOUNT_CONCURRENCY_DEFAULTS;
+  const settings = inferenceRequest ? settingsForRequest() : ACCOUNT_CONCURRENCY_DEFAULTS;
+  const limitsFor = (id) => accountLimits(settingsForRequest(), id);
+  const homeId = device.account_failover?.home_account_id;
+  const poolHome = settings.balance_enabled && homeId ? store.accountById(homeId) : account;
+  const pool = settings.balance_enabled && poolHome
+    ? balancePool({ ...selection, homeAccount: poolHome, settings, now: now() })
+    : [];
+  const sessionId = req.headers['session-id'];
+  const key = pool.length && sessionId ? `${device.id}\n${sessionId}\n` : null;
+  const preferredId = key ? concurrency.sessionAccount(key) : null;
+  const acquire = async (accountIds, preferred = null) => {
+    releaseSlot();
+    acquiring = true;
+    const result = await concurrency.acquire({
+      accountIds, preferredId: preferred, deviceId: device.id, limitsFor,
+      waitMs: settings.wait_seconds * 1000, maxWaiting: settings.max_waiting,
+      spillMs: settings.spill_seconds * 1000, signal: controller.signal,
+    });
+    acquiring = false;
+    if (result.ok) slot = result;
+    if (gone()) releaseSlot();
+    if (result.waitedMs >= 1000) {
+      log('codex_proxy_queued', {
+        account_id: result.accountId ?? preferred ?? accountIds[0],
+        device_id: device.id,
+        waited_ms: result.waitedMs,
+      });
+    }
+    return result;
+  };
+  const refuseQueue = (result, id) => {
+    const refusal = queueRefusal(result, limitsFor(id));
+    sendJson(res, refusal.status, errorBody('rate_limit_error', refusal.message), {
+      'Retry-After': String(refusal.retryAfterSeconds),
+      'x-gateway-queue': result.code === 'queue_full' ? 'full' : 'timeout',
+      ...(!req.readableEnded ? { Connection: 'close' } : {}),
+    });
+  };
+  const initialSlot = async (ids, preferred) => {
+    const result = await acquire(ids, preferred);
+    if (gone() || result.code === 'aborted') {
+      recordRejected(null, 'client_disconnected');
+      return false;
+    }
+    if (result.ok) return true;
+    recordRejected(429, result.code);
+    refuseQueue(result, preferred ?? ids[0]);
+    return false;
+  };
+  if (pool.length) {
+    if (!await initialSlot(pool.map((member) => member.id), preferredId) || gone()) return;
+    account = pool.find((member) => member.id === slot.accountId);
+  }
+  const failover = inferenceRequest ? beginFailover({
+    ...selection, account, pool, poolHome, log, logPrefix: 'codex_proxy', now,
+  }) : null;
+  if (failover) {
+    account = failover.account;
+    accountId = account.id;
+  }
 
   // The account was refused for quota and has not reset, and no backup can
   // take the request: answer with that refusal now — the same body and headers
@@ -370,6 +448,10 @@ export async function handleCodexProxy(req, res, {
     });
     sendCachedRefusal(res, failover.refusal, now());
     return;
+  }
+
+  if (inferenceRequest && slot?.accountId !== account.id) {
+    if (!await initialSlot([account.id]) || gone()) return;
   }
 
   // The credit guard, ahead of everything else: once the included quota is
@@ -401,10 +483,6 @@ export async function handleCodexProxy(req, res, {
     }
   }
 
-  // The model gate, evaluated before anything is acquired: no credential read,
-  // no concurrency slot, no upstream socket. A request refused here has cost
-  // the account nothing.
-  //
   // Two things can close it. The console-wide block rules apply to every
   // account; the low-quota guard applies to an account that opted in, and only
   // while its quota reading is below the threshold. When neither is in force
@@ -471,7 +549,7 @@ export async function handleCodexProxy(req, res, {
   let gatePrefix = relayPrefix;
   if (gated) {
     gatePrefix ??= await readModelPrefix(req);
-    if (gatePrefix.aborted || res.destroyed) {
+    if (gatePrefix.aborted || gone()) {
       log('codex_proxy_client_gone_during_model_read', {
         account_id: account.id,
         device_id: device.id,
@@ -524,6 +602,7 @@ export async function handleCodexProxy(req, res, {
   try {
     credential = await readCredential(account);
   } catch (error) {
+    if (gone()) return recordRejected(null, 'client_disconnected');
     const code = error instanceof CodexCredentialError ? error.code : 'credential_unavailable';
     log('codex_proxy_credential_unavailable', {
       account_id: account.id,
@@ -534,21 +613,13 @@ export async function handleCodexProxy(req, res, {
     sendJson(res, 503, errorBody('api_error', code));
     return;
   }
-  // Every listener that frees a resource is registered after this point. If the
-  // client went away while the awaits above were pending, `res` has already
-  // emitted 'close' and every once() below would be waiting on an event that
-  // cannot fire again: the concurrency slot would be taken and never released,
-  // and that Map is shared with the Claude proxy, so with a concurrency cap
-  // configured, that many such cancellations 429 the device on /claude too,
-  // until the process restarts. handleClaudeProxy is immune only because its
-  // credential read is synchronous.
-  //
   // `req.destroyed` is checked only when the gate did not read the body to its
   // end: Node destroys the IncomingMessage the moment a body has been fully
   // consumed, so after a short gated request that flag is true on the
   // *successful* path, and testing it unconditionally would refuse every
   // request the gate let through.
-  if (res.destroyed || (!gatePrefix?.ended && req.destroyed)) {
+  if (gone() || (!gatePrefix?.ended && req.destroyed)) {
+    releaseSlot();
     log('codex_proxy_client_gone_during_credential_read', {
       account_id: account.id,
       device_id: device.id,
@@ -617,6 +688,7 @@ export async function handleCodexProxy(req, res, {
   let upstream;
   let transport;
   const headers = forwardHeaders(req.headers);
+  if (pool.length && preferredId !== account.id) delete headers['x-codex-turn-state'];
   const pointUpstreamAt = (target) => {
     upstreamApiKey = isCodexApiKeyAccount(target);
     upstream = new URL(
@@ -815,6 +887,7 @@ export async function handleCodexProxy(req, res, {
     upstreamStatus = status;
     if (status >= 200 && status < 300) {
       if (inferenceRequest) exhaustion.succeeded(account.id, now());
+      if (key) concurrency.rememberSession(key, account.id);
       failover?.recordMove();
     }
     const requestId = upstreamRes.headers['request-id'] ?? upstreamRes.headers['x-request-id'];
@@ -920,7 +993,7 @@ export async function handleCodexProxy(req, res, {
   };
 
   // The refused attempt gets its own row, on the account that refused it.
-  const recordFailedOverAttempt = (fromAccount, statusCode) => {
+  const recordFailedOverAttempt = (fromAccount, statusCode, outcome) => {
     let model = null;
     try {
       model = requestMetadata.snapshot()?.model ?? null;
@@ -939,7 +1012,7 @@ export async function handleCodexProxy(req, res, {
       model,
       stream: null,
       statusCode,
-      outcome: 'quota_failover',
+      outcome,
       ttfbMs: Math.max(0, Math.round(performance.now() - startedAtMonotonic)),
       durationMs: Math.max(0, Math.round(performance.now() - startedAtMonotonic)),
       requestBytes: requestLimit.bytes(),
@@ -951,8 +1024,9 @@ export async function handleCodexProxy(req, res, {
 
   // A backup whose credential cannot be read, or has lapsed, is skipped like
   // an exhausted one.
-  const nextBackupWithCredential = async () => {
-    for (let backup = failover.nextBackup(); backup; backup = failover.nextBackup()) {
+  const nextBackupWithCredential = async (quota) => {
+    const next = () => failover.nextBackup({ allowLastResort: quota });
+    for (let backup = next(); backup; backup = next()) {
       // The body has already been judged against the home account's gate, not
       // this one's. A paid API-key backup with its guard on only takes a model
       // the guard allows; a body whose model is not known yet is not sent.
@@ -961,12 +1035,32 @@ export async function handleCodexProxy(req, res, {
         && !codexGuardAllowsModel(requestMetadata.snapshot()?.model ?? null)) {
         continue;
       }
+      if (quota) {
+        const result = await acquire([backup.id]);
+        if (gone() || metricFinalized) return null;
+        if (!result.ok) {
+          pendingOutcome = result.code;
+          refuseQueue(result, backup.id);
+          return null;
+        }
+      } else {
+        releaseSlot();
+        slot = concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor });
+        if (!slot) continue;
+      }
+      if (!acceptCandidate(backup) || (normalizeCodexCreditGuard(backup.codex_credit_guard).enabled
+        && includedQuotaExhaustion(mergedUsage(backup.id), now()))) {
+        releaseSlot();
+        continue;
+      }
       try {
         const backupCredential = await readCredential(backup);
+        if (gone() || metricFinalized) return null;
         if (backupCredential.expiresAtMs > now()) return { backup, credential: backupCredential };
       } catch {
-        // Try the next one.
+        if (gone() || metricFinalized) return null;
       }
+      releaseSlot();
     }
     return null;
   };
@@ -1050,29 +1144,28 @@ export async function handleCodexProxy(req, res, {
             headers: codexRateLimitHeaders(upstreamRes.headers),
           });
           quotaSignal.observe(account.id, upstreamRes.headers, now());
-          if (rejection) {
-            const entry = exhaustion.mark(account.id, {
-              ...rejection,
-              reply: { headers: responseHeaders(upstreamRes.headers), body },
-            }, now());
-            const found = bodyCopy && failoversUsed < MAX_FAILOVERS
-              ? await nextBackupWithCredential()
-              : null;
-            if (clientAborted || metricFinalized) return;
+          const entry = rejection ? exhaustion.mark(account.id, {
+            ...rejection,
+            reply: { headers: responseHeaders(upstreamRes.headers), body },
+          }, now()) : null;
+          if (bodyCopy && failoversUsed < MAX_FAILOVERS && (rejection || settings.enabled || pool.length)) {
+            if (gone() || metricFinalized) return;
+            const found = await nextBackupWithCredential(Boolean(rejection));
+            if (gone() || metricFinalized) return;
             if (found) {
               failoversUsed += 1;
               superseded = true;
-              const exhausted = account;
-              recordFailedOverAttempt(exhausted, upstreamRes.statusCode);
-              log('codex_proxy_quota_failover', {
+              const outcome = rejection ? 'quota_failover' : 'burst_failover';
+              recordFailedOverAttempt(account, upstreamRes.statusCode, outcome);
+              log(`codex_proxy_${outcome}`, {
                 stage: 'response',
                 device_id: device.id,
-                from_account_id: exhausted.id,
+                from_account_id: account.id,
                 to_account_id: found.backup.id,
-                claim: rejection.claim,
-                resets_at: new Date(entry.until).toISOString(),
+                claim: rejection?.claim ?? null,
+                resets_at: entry ? new Date(entry.until).toISOString() : null,
               });
-              failover.moveTo(found.backup);
+              failover.moveTo(found.backup, { accountWide: Boolean(rejection) });
               account = found.backup;
               credential = found.credential;
               pointUpstreamAt(account);
@@ -1166,7 +1259,7 @@ export async function handleCodexProxy(req, res, {
 
   req.once('aborted', () => {
     clientAborted = true;
-    finalizeMetric('client_aborted');
+    finalizeMetric(acquiring ? 'client_disconnected' : 'client_aborted');
     currentUpstreamReq?.destroy();
   });
 

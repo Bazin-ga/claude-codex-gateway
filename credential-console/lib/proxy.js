@@ -36,6 +36,13 @@ import {
   quotaExhaustion,
   sendCachedRefusal,
 } from './account-failover.js';
+import {
+  ACCOUNT_CONCURRENCY_DEFAULTS,
+  accountConcurrency,
+  accountLimits,
+  balancePool,
+  queueRefusal,
+} from './account-concurrency.js';
 
 /**
  * The body a replayed refusal carries: the shape the Messages API refuses
@@ -356,6 +363,7 @@ export async function handleClaudeProxy(req, res, {
   responseContentAssemblerFactory = createResponseContentAssembler,
   usageSnapshotFor = () => null,
   exhaustion = quotaExhaustion,
+  concurrency = accountConcurrency,
   relay = null,
   // Gemini turns inside a Claude Code session (`/model gemini-...`); see
   // gemini-anthropic.js. Consulted before the relay, on the same body head.
@@ -505,9 +513,7 @@ export async function handleClaudeProxy(req, res, {
   const gateRulesOn = anyModelBlockRuleEnabled(blockRules);
   if (gateRulesOn) {
     gatePrefix ??= await readModelPrefix(req);
-    // This is the only await before the listeners that free resources are
-    // registered, so a client that left while it was pending is caught here
-    // or not at all. A body read to its end leaves `req.destroyed` true on
+    // A body read to its end leaves `req.destroyed` true on
     // the successful path, which is why that flag only counts when it was not.
     if (gatePrefix.aborted || res.destroyed || (!gatePrefix.ended && req.destroyed)) {
       log('claude_proxy_client_gone_during_model_read', {
@@ -541,6 +547,87 @@ export async function handleClaudeProxy(req, res, {
   // The model, when the relay or the gate has already read it: a model whose
   // own allowance is gone on this account can go to a backup before sending.
   const prefixModel = gatePrefix ? gatePrefix.scanner.snapshot().model ?? gatePrefix.model : null;
+  const inference = req.method === 'POST' && upstreamPath === '/v1/messages';
+  const settingsForRequest = () => store.accountConcurrencySettings?.() ?? ACCOUNT_CONCURRENCY_DEFAULTS;
+  const settings = inference ? settingsForRequest() : ACCOUNT_CONCURRENCY_DEFAULTS;
+  const limitsFor = (id) => accountLimits(settingsForRequest(), id);
+  const family = claudeModelFamily(prefixModel);
+  const homeId = device.account_failover?.home_account_id;
+  const poolHome = inference && settings.balance_enabled && homeId ? store.accountById(homeId) : account;
+  const pool = inference && poolHome ? balancePool({
+    store, device, homeAccount: poolHome, settings, exhaustion, usageSnapshotFor, family,
+  }) : [];
+  const sessionId = req.headers['x-claude-code-session-id'];
+  const sessionKey = pool.length && sessionId
+    ? `${device.id}\n${sessionId}\n${req.headers['x-claude-code-agent-id'] ?? ''}` : null;
+  const controller = new AbortController();
+  let slot = null;
+  let acquiring = false;
+  let drainingQueuedUpload = false;
+  const releaseSlot = () => {
+    slot?.release();
+    slot = null;
+  };
+  const stop = () => {
+    controller.abort();
+    releaseSlot();
+  };
+  const stopped = () => res.destroyed || req.aborted || res.writableEnded || controller.signal.aborted
+    || req.socket?.destroyed || req.socket?.readableEnded;
+  if (inference) {
+    res.once('finish', stop);
+    res.once('close', stop);
+    req.once('aborted', stop);
+    if (stopped()) {
+      recordRejected(null, 'client_disconnected');
+      return;
+    }
+  }
+  const acquire = async (accountIds, preferredId = null) => {
+    acquiring = true;
+    try {
+      const result = await concurrency.acquire({
+        accountIds, preferredId, deviceId: device.id, limitsFor,
+        waitMs: settings.wait_seconds * 1000, maxWaiting: settings.max_waiting,
+        spillMs: settings.spill_seconds * 1000, signal: controller.signal,
+      });
+      if (result.ok) slot = result;
+      if (stopped()) releaseSlot();
+      if (result.waitedMs >= 1000) log('claude_proxy_queued', {
+        account_id: result.accountId ?? accountIds[0], device_id: device.id, waited_ms: result.waitedMs,
+      });
+      return result;
+    } finally {
+      acquiring = false;
+    }
+  };
+  const refuseQueue = (result, id) => {
+    const refusal = queueRefusal(result, limitsFor(id));
+    sendJson(res, refusal.status, {
+      type: 'error', error: { type: 'rate_limit_error', message: refusal.message },
+    }, {
+      'Retry-After': String(refusal.retryAfterSeconds),
+      'x-gateway-queue': result.code === 'queue_full' ? 'full' : 'timeout',
+      ...(!req.readableEnded ? { Connection: 'close' } : {}),
+    });
+  };
+  const admitted = (result, id) => {
+    if (stopped() || result.code === 'aborted') {
+      releaseSlot();
+      recordRejected(null, 'client_disconnected');
+      return false;
+    }
+    if (result.ok) return true;
+    recordRejected(429, result.code);
+    refuseQueue(result, id);
+    return false;
+  };
+  if (pool.length) {
+    const ids = pool.map((candidate) => candidate.id);
+    const result = await acquire(ids, sessionKey ? concurrency.sessionAccount(sessionKey) : null);
+    if (!admitted(result, ids[0])) return;
+    account = pool.find((candidate) => candidate.id === slot.accountId);
+  }
   // Quota failover: possibly back home, possibly straight to a backup. See
   // beginFailover for the rules.
   const failover = beginFailover({
@@ -549,7 +636,9 @@ export async function handleClaudeProxy(req, res, {
     account,
     exhaustion,
     usageSnapshotFor,
-    family: claudeModelFamily(prefixModel),
+    family,
+    pool,
+    poolHome,
     log,
     logPrefix: 'claude_proxy',
   });
@@ -572,18 +661,11 @@ export async function handleClaudeProxy(req, res, {
     sendCachedRefusal(res, failover.refusal);
     return;
   }
-  // A backup whose credential cannot be read is skipped like an exhausted one.
-  const backupWithCredential = (options) => {
-    for (let backup = failover.nextBackup(options); backup; backup = failover.nextBackup(options)) {
-      try {
-        const token = store.accountCredential(backup.id)?.oauth_token;
-        if (token) return { backup, token };
-      } catch {
-        // Try the next one.
-      }
-    }
-    return null;
-  };
+  if (inference && slot?.accountId !== account.id) {
+    releaseSlot();
+    const result = await acquire([account.id]);
+    if (!admitted(result, account.id)) return;
+  }
 
   let credential;
   try {
@@ -857,6 +939,13 @@ export async function handleClaudeProxy(req, res, {
     }, { accountId: fromAccount.id, deviceId: device.id });
   };
 
+  const backupToken = (backup) => {
+    try {
+      return store.accountCredential(backup.id)?.oauth_token;
+    } catch {
+      return null;
+    }
+  };
   const sendUpstream = (bodyBuffer) => {
     if (clientAborted || metricFinalized) return undefined;
     attemptsUsed += 1;
@@ -902,44 +991,65 @@ export async function handleClaudeProxy(req, res, {
           const entry = accountWide
             ? exhaustion.mark(account.id, refusal)
             : exhaustion.markModel(account.id, family, refusal);
-          const found = failover.enabled && !clientAborted && failoversUsed < MAX_FAILOVERS
-            ? backupWithCredential({ family })
+          const candidate = failover.enabled && !clientAborted && failoversUsed < MAX_FAILOVERS
+            ? failover.nextBackup({ family })
             : null;
-          if (found) {
+          if (candidate) {
             failoversUsed += 1;
             superseded = true;
             const exhausted = account;
             recordFailedOverAttempt(exhausted, status);
-            const resetsAtMs = entry?.until ?? rejection.resetsAtMs;
-            log('claude_proxy_quota_failover', {
-              stage: 'response',
-              device_id: device.id,
-              from_account_id: exhausted.id,
-              to_account_id: found.backup.id,
-              claim: rejection.claim,
-              scope: rejection.scope,
-              ...(accountWide ? {} : { model_family: family }),
-              resets_at: Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null,
-            });
-            failover.moveTo(found.backup, { accountWide });
-            account = found.backup;
-            headers.authorization = `Bearer ${found.token}`;
             upstreamRes.once('error', () => {});
             upstreamRes.resume();
             if (!requestBodyFinished) {
-              // The upstream answered before the upload ended. Keep reading the
-              // client into the buffer, but stop feeding a request that has
-              // already been refused.
+              req.pause();
               bodyAccumulator.unpipe(upstreamReq);
-              bodyAccumulator.resume();
               upstreamReq.destroy();
+              currentUpstreamReq = null;
             }
-            const replay = () => {
-              if (clientAborted || metricFinalized) return;
-              sendUpstream(Buffer.concat(bodyChunks));
+            const switchAccount = async () => {
+              for (let backup = candidate; backup; backup = failover.nextBackup({ family })) {
+                releaseSlot();
+                if (inference) {
+                  const result = await acquire([backup.id]);
+                  if (stopped() || metricFinalized || pendingOutcome || result.code === 'aborted') {
+                    releaseSlot();
+                    return;
+                  }
+                  if (!result.ok) {
+                    pendingOutcome = result.code;
+                    refuseQueue(result, backup.id);
+                    return;
+                  }
+                }
+                const token = backupToken(backup);
+                if (!token) continue;
+                const resetsAtMs = entry?.until ?? rejection.resetsAtMs;
+                log('claude_proxy_quota_failover', {
+                  stage: 'response',
+                  device_id: device.id,
+                  from_account_id: exhausted.id,
+                  to_account_id: backup.id,
+                  claim: rejection.claim,
+                  scope: rejection.scope,
+                  ...(accountWide ? {} : { model_family: family }),
+                  resets_at: Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null,
+                });
+                failover.moveTo(backup, { accountWide });
+                account = backup;
+                headers.authorization = `Bearer ${token}`;
+                const replay = () => sendUpstream(Buffer.concat(bodyChunks));
+                if (requestBodyFinished) replay();
+                else {
+                  bodyFinishedWaiters.push(replay);
+                  bodyAccumulator.resume();
+                  if (!req.readableEnded) req.resume();
+                }
+                return;
+              }
+              sendJson(res, 429, JSON.parse(CLAUDE_REFUSAL_BODY), { ...replayHeaders, connection: 'close' });
             };
-            if (requestBodyFinished) replay();
-            else bodyFinishedWaiters.push(replay);
+            switchAccount().catch((error) => res.destroy(error));
             return;
           }
         }
@@ -955,8 +1065,17 @@ export async function handleClaudeProxy(req, res, {
           && failover.enabled
           && !clientAborted
           && failoversUsed < MAX_FAILOVERS) {
-          const found = backupWithCredential({ family });
-          if (found) {
+          for (let backup = failover.nextBackup({ family }); backup; backup = failover.nextBackup({ family })) {
+            releaseSlot();
+            if (inference) {
+              slot = concurrency.tryAcquire({ accountId: backup.id, deviceId: device.id, limitsFor });
+              if (!slot) continue;
+            }
+            const token = backupToken(backup);
+            if (!token) {
+              releaseSlot();
+              continue;
+            }
             failoversUsed += 1;
             superseded = true;
             const limited = account;
@@ -964,10 +1083,10 @@ export async function handleClaudeProxy(req, res, {
               stage: 'response',
               device_id: device.id,
               from_account_id: limited.id,
-              to_account_id: found.backup.id,
+              to_account_id: backup.id,
             });
-            account = found.backup;
-            headers.authorization = `Bearer ${found.token}`;
+            account = backup;
+            headers.authorization = `Bearer ${token}`;
             upstreamRes.once('error', () => {});
             upstreamRes.resume();
             if (!requestBodyFinished) {
@@ -1014,6 +1133,7 @@ export async function handleClaudeProxy(req, res, {
         attemptSettled = true;
         activeUpstreamRes = upstreamRes;
         if (status >= 200 && status < 300) {
+          if (sessionKey) concurrency.rememberSession(sessionKey, account.id);
           exhaustion.succeeded(account.id, Date.now(), { family });
           failover.recordMove();
         }
@@ -1178,7 +1298,7 @@ export async function handleClaudeProxy(req, res, {
   });
   res.once('close', () => {
     if (res.writableFinished || metricFinalized) return;
-    if (!pendingOutcome) pendingOutcome = 'client_aborted';
+    if (!pendingOutcome) pendingOutcome = acquiring || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
     if (pendingOutcome === 'client_aborted') clientAborted = true;
     cancelPendingRetry();
     finalizeMetric(pendingOutcome, upstreamStatus);
@@ -1188,7 +1308,7 @@ export async function handleClaudeProxy(req, res, {
   req.once('aborted', () => {
     if (metricFinalized) return;
     clientAborted = true;
-    pendingOutcome = 'client_aborted';
+    pendingOutcome = acquiring || drainingQueuedUpload ? 'client_disconnected' : 'client_aborted';
     cancelPendingRetry();
     finalizeMetric(pendingOutcome, upstreamStatus);
     if (currentUpstreamReq && !currentUpstreamReq.destroyed) currentUpstreamReq.destroy();
@@ -1225,8 +1345,23 @@ export async function handleClaudeProxy(req, res, {
     finalizeCompletedWhenReady();
   });
 
-  const initialUpstreamReq = sendUpstream(null);
-  requestMetadata.stream.pipe(requestLimit.stream).pipe(bodyAccumulator).pipe(initialUpstreamReq);
+  requestMetadata.stream.pipe(requestLimit.stream).pipe(bodyAccumulator);
+  // A client can leave while queued without this process seeing it: the close
+  // sits behind upload bytes nobody has read. So after a wait the whole upload
+  // is taken in first, and only one that arrives complete from a client still
+  // connected goes upstream. (An interim 1xx answer would reveal the close
+  // sooner, but nginx relays it as the final response.)
+  if (slot?.waitedMs > 0 && req.socket?.isPaused()) {
+    drainingQueuedUpload = true;
+    bodyFinishedWaiters.push(() => setTimeout(() => {
+      if (stopped() || metricFinalized || pendingOutcome) return;
+      drainingQueuedUpload = false;
+      sendUpstream(Buffer.concat(bodyChunks));
+    }, 1));
+    bodyAccumulator.resume();
+  } else {
+    bodyAccumulator.pipe(sendUpstream(null));
+  }
 
   // While a block rule is on, the rest of the body is scanned on its way past
   // and a chunk is only forwarded once it has been cleared. A refused chunk is
