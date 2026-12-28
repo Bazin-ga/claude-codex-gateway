@@ -572,8 +572,8 @@ export async function handleClaudeProxy(req, res, {
   let waitingFor = null;
   let waitedForAdmission = false;
   let drainingQueuedUpload = false;
-  const releaseSlot = () => {
-    slot?.release();
+  const releaseSlot = (options) => {
+    slot?.release(options);
     slot = null;
   };
   const stop = () => {
@@ -664,12 +664,14 @@ export async function handleClaudeProxy(req, res, {
       account = member;
       break;
     }
-    releaseSlot();
     if (!pool.length) sessionKey = null;
+    // Balancing was switched off meanwhile: a slot on the device's own account
+    // is the one it needs now.
+    if (pool.length || slot.accountId !== account.id) releaseSlot({ sent: false });
   }
   // Quota failover: possibly back home, possibly straight to a backup. See
   // beginFailover for the rules.
-  const failover = beginFailover({
+  const preflight = () => beginFailover({
     store,
     device,
     account,
@@ -681,11 +683,42 @@ export async function handleClaudeProxy(req, res, {
     log,
     logPrefix: 'claude_proxy',
   });
+  let failover = preflight();
   account = failover.account;
+  let reconsidered = false;
+  while (inference && !failover.refusal && slot?.accountId !== account.id) {
+    releaseSlot({ sent: false });
+    const result = await acquire([account.id], null, remaining());
+    if (!admitted(result, account)) return;
+    if (!waitedForAdmission) break;
+    if (!refreshDevice()) return unavailable();
+    const eligible = failover.revalidate(account, { device });
+    if (eligible) {
+      account = eligible;
+      break;
+    }
+    const backup = failover.nextBackup({ allowLastResort: false });
+    if (backup) {
+      failover.moveTo(backup);
+      account = backup;
+      continue;
+    }
+    // Nothing else to offer. Decide once more from the device's own account,
+    // as for a request arriving now: usually its cached refusal. After that it
+    // answers for itself, unless that is a hard no.
+    const own = store.accountById((failover.failedOverFrom ?? account).id);
+    if (!own || own.status === 'disabled' || deviceBlocksAccount(device, own.id)) return unavailable();
+    account = own;
+    if (reconsidered) continue;
+    reconsidered = true;
+    failover = preflight();
+    account = failover.account;
+  }
   // The account was refused for quota and has not reset, and no backup can
   // take the request: answer with that refusal now instead of spending a round
   // trip to collect it again.
   if (failover.refusal && upstreamPath === '/v1/messages') {
+    releaseSlot({ sent: false });
     log('claude_proxy_cached_refusal', {
       account_id: account.id,
       device_id: device.id,
@@ -699,30 +732,6 @@ export async function handleClaudeProxy(req, res, {
     });
     sendCachedRefusal(res, failover.refusal);
     return;
-  }
-  while (inference && slot?.accountId !== account.id) {
-    releaseSlot();
-    const result = await acquire([account.id], null, remaining());
-    if (!admitted(result, account)) return;
-    if (!waitedForAdmission) break;
-    if (!refreshDevice()) return unavailable();
-    const eligible = failover.revalidate(account, { device });
-    if (eligible) {
-      account = eligible;
-      break;
-    }
-    const backup = failover.nextBackup({ allowLastResort: false });
-    if (!backup) {
-      // Nothing better to offer: the account answers for itself, as it would
-      // for a request that never had to wait. Only a hard no is refused here.
-      const own = store.accountById(account.id);
-      if (!own || own.status === 'disabled' || deviceBlocksAccount(device, own.id)) return unavailable();
-      account = own;
-      break;
-    }
-    releaseSlot();
-    failover.moveTo(backup);
-    account = backup;
   }
 
   let credential;

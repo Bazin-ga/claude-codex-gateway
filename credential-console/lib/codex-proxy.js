@@ -330,10 +330,10 @@ export async function handleCodexProxy(req, res, {
   let waitingFor = null;
   let burstSlot = null;
   let waited = false;
-  const releaseSlot = () => {
+  const releaseSlot = (options) => {
     const held = slot;
     slot = null;
-    held?.release();
+    held?.release(options);
   };
   const stop = () => {
     controller.abort();
@@ -391,7 +391,7 @@ export async function handleCodexProxy(req, res, {
   const preferredId = key ? concurrency.sessionAccount(key) : null;
   const waitBudget = settings.wait_seconds * 1000;
   const acquire = async (target, accountIds, preferred, waitMs) => {
-    releaseSlot();
+    releaseSlot({ sent: false });
     waitingFor = target;
     const result = await concurrency.acquire({
       accountIds, preferredId: preferred, deviceId: device.id, limitsFor,
@@ -460,11 +460,13 @@ export async function handleCodexProxy(req, res, {
     }
     account = pool.find((member) => member.id === slot.accountId);
     if (account) break;
-    releaseSlot();
     if (!pool.length) {
       key = null;
       account = store.accountById(selectedId);
     }
+    // Balancing was switched off meanwhile: a slot on the device's own account
+    // is the one it needs now.
+    if (pool.length || slot.accountId !== selectedId) releaseSlot({ sent: false });
   }
   const unavailable = () => {
     recordRejected(403);
@@ -476,28 +478,30 @@ export async function handleCodexProxy(req, res, {
   });
   let failover = inferenceRequest ? preflight() : null;
   if (failover) account = failover.account;
+  let reconsidered = false;
   while (failover && !failover.refusal && slot?.accountId !== account.id) {
     if (!await initialSlot([account]) || gone()) return;
     if (!waited) break;
     account = store.accountById(slot.accountId);
     if (failover.failedOverFrom && !eligibleBackup(account, selection.device)) {
-      const backup = failover.nextBackup({ allowLastResort: false });
-      if (backup) {
-        releaseSlot();
-        account = backup;
+      account = failover.nextBackup({ allowLastResort: false });
+      if (account) {
         failover.moveTo(account);
         continue;
       }
-      // Nothing better to offer: unless it is a hard no, checked next, the
-      // account answers for itself, as it would without a wait.
-    }
+      // Nothing else to offer: back to the device's own account, below.
+      account = store.accountById(failover.failedOverFrom.id);
+    } else if (failover.failedOverFrom) break;
     if (!account || account.provider !== 'codex' || account.status === 'disabled'
       || deviceBlocksAccount(selection.device, account.id)) return unavailable();
-    if (!failover.failedOverFrom && slot.waitedMs > 0) {
-      failover = preflight();
-      account = failover.account;
-    }
+    // Decide once more, as for a request arriving now: usually its cached
+    // refusal. After that the account answers for itself.
+    if (reconsidered) continue;
+    reconsidered = true;
+    failover = preflight();
+    account = failover.account;
   }
+  if (failover?.refusal) releaseSlot({ sent: false });
   if (settings.enabled || settings.balance_enabled) accountId = account.id;
 
   // The account was refused for quota and has not reset, and no backup can
@@ -682,7 +686,7 @@ export async function handleCodexProxy(req, res, {
   // consumed, so after a short gated request that flag is true on the
   // *successful* path, and testing it unconditionally would refuse every
   // request the gate let through.
-  if (gone() || (!gatePrefix?.ended && req.destroyed)) {
+  if (gone() || (!gatePrefix?.ended && !req.readableEnded && req.destroyed)) {
     releaseSlot();
     log('codex_proxy_client_gone_during_credential_read', {
       account_id: account.id,

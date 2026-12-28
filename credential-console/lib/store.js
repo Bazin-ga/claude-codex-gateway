@@ -1244,7 +1244,10 @@ export class CredentialStore {
           });
         }
         this.state.accounts = this.state.accounts.filter((entry) => entry.id !== id);
-        delete this.state.account_concurrency?.accounts?.[id];
+        if (this.state.account_concurrency?.accounts?.[id]) {
+          const { [id]: dropped, ...accounts } = this.state.account_concurrency.accounts;
+          this.state.account_concurrency = { ...this.state.account_concurrency, accounts };
+        }
         // Half-finished authorization sessions and unredeemed enrollment links for a
         // deleted account are unusable; leaving them would let a stale link resolve
         // against a missing row.
@@ -1604,8 +1607,16 @@ export class CredentialStore {
     return normalizeExpiringQuota(this.state.expiring_quota);
   }
 
+  /**
+   * Read for every waiting request each time the queue moves, so the
+   * normalized form is kept until the stored settings are replaced.
+   */
   accountConcurrencySettings() {
-    return normalizeAccountConcurrency(this.state.account_concurrency);
+    const stored = this.state.account_concurrency;
+    if (!this.concurrencyCache || this.concurrencyCache.stored !== stored) {
+      this.concurrencyCache = { stored, settings: normalizeAccountConcurrency(stored) };
+    }
+    return this.concurrencyCache.settings;
   }
 
   async setAccountConcurrency({ actor = null, ...input }) {

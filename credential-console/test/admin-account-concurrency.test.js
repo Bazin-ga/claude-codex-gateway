@@ -79,6 +79,7 @@ test('both forms show saved values, survive reload and clear overrides on reques
   assert.match(cleared, /0 \/ 17/);
   assert.match(cleared, /value="" placeholder="80"/);
   await store.deleteAccount(id, { confirmAlias: 'first' });
+  assert.equal(store.accountConcurrencySettings().accounts[id], undefined);
   assert.equal((await reload()).accounts[id], undefined);
 });
 

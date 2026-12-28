@@ -448,3 +448,61 @@ for (const complete of [false, true]) {
     assert.equal(reply.statusCode, 200);
   });
 }
+
+test('queued turns with a model block rule on all reach upstream', async (t) => {
+  const gateway = await harness(t, { default_limit: 2 });
+  gateway.store.modelBlockRules = () => [{ id: 'r', enabled: true, patterns: ['deny-model'], message_en: 'no', message_zh: 'no' }];
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  const send = () => new Promise((resolve, reject) => {
+    const request = http.request(gateway.url, {
+      method: 'POST', agent, headers: { authorization: 'Bearer device', 'content-type': 'application/json' },
+    }, (response) => { response.resume(); response.once('end', () => resolve(response.statusCode)); });
+    request.once('error', reject);
+    request.end('{"model":"gpt-6"}');
+  });
+  const answers = Promise.all(Array.from({ length: 10 }, send));
+  for (let index = 0; index < 10; index += 1) (await gateway.call(index)).res.end('ok');
+  assert.deepEqual(await answers, Array(10).fill(200));
+  assert.equal(gateway.load().active, 0);
+});
+
+for (const change of ['unhealthy', 'exhausted', 'guarded']) {
+  test(`the only backup becoming ${change} while queued gives the cached refusal, as for a new request`, async (t) => {
+    const gateway = await harness(t);
+    gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['spare'] };
+    gateway.exhaustion.mark('home', { reply: { headers: {}, body: Buffer.from('original') } });
+    const lock = gateway.hold('spare');
+    const pending = gateway.post();
+    await until(() => gateway.load('spare').waiting === 1);
+    if (change === 'unhealthy') gateway.accounts.spare.status = 'unhealthy';
+    if (change === 'exhausted') gateway.exhaustion.mark('spare');
+    if (change === 'guarded') {
+      gateway.remaining.spare = 20;
+      gateway.accounts.spare.codex_guard = { enabled: true, threshold_percent: 50 };
+    }
+    lock.release();
+    const answer = await pending;
+    assert.equal(answer.status, 429);
+    assert.equal(await answer.text(), 'original');
+    assert.deepEqual(gateway.calls, []);
+    assert.equal(gateway.load('spare').active, 0);
+    assert.equal(gateway.load().active, 0);
+  });
+}
+
+test('balancing switched off during a wait counts one start, not two', async (t) => {
+  const gateway = await harness(t, {
+    balance_enabled: true, accounts: { home: { balanced: true } }, per_minute: 2, wait_seconds: 1,
+  });
+  const first = gateway.post();
+  const one = await gateway.call(0);
+  const second = gateway.post();
+  await until(() => gateway.load().waiting === 1);
+  gateway.settings.balance_enabled = false;
+  one.res.end();
+  await first;
+  (await gateway.call(1)).res.end();
+  assert.equal((await second).status, 200);
+  assert.equal(gateway.load().last_minute, 2);
+});

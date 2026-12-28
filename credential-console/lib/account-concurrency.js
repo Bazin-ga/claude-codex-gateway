@@ -135,9 +135,15 @@ export class AccountConcurrency {
     let released = false;
     return {
       ok: true, accountId, waitedMs: now - started,
-      release: () => {
+      // `sent: false` hands back a slot nothing was sent on, so it does not
+      // use up the account's requests for this minute.
+      release: ({ sent = true } = {}) => {
         if (released) return;
         released = true;
+        if (!sent) {
+          const start = load.starts.lastIndexOf(now);
+          if (start !== -1) load.starts.splice(start, 1);
+        }
         const ended = this.now();
         load.peaks.at(-1).until = ended;
         load.active--;

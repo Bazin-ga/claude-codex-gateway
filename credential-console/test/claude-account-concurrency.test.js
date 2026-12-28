@@ -292,7 +292,9 @@ test('preflight moves the slot if a pool member runs out while queued', async (c
   await until(() => gateway.load().waiting === 1);
   gateway.exhaustion.mark('home');
   home.release();
-  await until(() => gateway.load().last_minute === 2 && gateway.load().active === 0);
+  await until(() => gateway.load().waiting === 0 && gateway.load().active === 0);
+  // Only the held slot counts: nothing was sent on the one handed back.
+  assert.equal(gateway.load().last_minute, 1);
   assert.equal(gateway.load('backup').waiting, 1);
   backup.release();
   assert.equal((await client.done).text, 'backup');
@@ -598,4 +600,21 @@ test('a backup taken out of the pool while a request waits for it is not used', 
   assert.equal(answer.status, 429);
   assert.equal(answer.text, 'ORIGINAL');
   assert.deepEqual(gateway.calls, ['home']);
+});
+
+test('the only backup becoming unhealthy while queued gives the cached refusal; an unsent slot is not a start', async (context) => {
+  const gateway = await fixture(context, (req, res) => { req.resume(); res.end('ok'); });
+  gateway.accounts.home.failover = { enabled: true, backup_account_ids: ['backup'] };
+  gateway.exhaustion.mark('home', { reply: { headers: {}, body: Buffer.from('original') } });
+  const busy = gateway.hold('backup');
+  const client = gateway.start();
+  await until(() => gateway.load('backup').waiting === 1);
+  gateway.accounts.backup.status = 'unhealthy';
+  busy.release();
+  const answer = await client.done;
+  assert.equal(answer.status, 429);
+  assert.equal(answer.text, 'original');
+  assert.deepEqual(gateway.calls, []);
+  assert.equal(gateway.load('backup').active, 0);
+  assert.equal(gateway.load('backup').last_minute, 1);
 });
