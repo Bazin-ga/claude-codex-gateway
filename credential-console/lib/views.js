@@ -11,6 +11,7 @@ import {
 import { normalizeCodexCreditGuard } from './codex-credit-guard.js';
 import { FAILOVER_MAX_BACKUPS, deviceBlocksAccount, normalizeAccountFailover } from './account-failover.js';
 import { expiringQuotaStatus, isExpiringMove, normalizeExpiringQuota } from './expiring-quota.js';
+import { ACCOUNT_CONCURRENCY_DEFAULTS } from './account-concurrency.js';
 import { PAGE_CONTENT_END, PAGE_CONTENT_START, escapeHtml } from './http.js';
 import { MODEL_BLOCK_MAX_MESSAGE_CHARS } from './model-block-rules.js';
 import { bedrockExampleModel } from './bedrock-models.js';
@@ -6134,7 +6135,60 @@ function expiringQuotaSection({ accounts, devices, settings, csrf, explainer = n
   </article>`;
 }
 
+function concurrencySection(accounts, readings, settings, csrf) {
+  const byId = new Map(readings.map((row) => [row.id, row]));
+  const token = `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
+  const save = '<button type="submit" data-i18n="expiring-save">Save</button>';
+  const toggle = (name, label, checked) => `<label class="guard-toggle wide"><input type="checkbox" name="${name}" value="1"${checked ? ' checked' : ''}><span data-i18n="load-${name}">${label}</span></label>`;
+  const field = (name, label, min, max) => `<label><span data-i18n="load-${name}">${label}</span>
+    <input type="number" name="${name}" required min="${min}" max="${max}" value="${settings[name]}"></label>`;
+  const rows = accounts.map((account) => {
+    const row = byId.get(account.id);
+    const own = settings.accounts?.[account.id];
+    const cell = (key, value) => `<td data-load="${key}">${escapeHtml(String(value))}</td>`;
+    return `<tr id="concurrency-${escapeHtml(account.id)}">
+      <td><strong>${escapeHtml(account.alias)}</strong></td><td>${providerLabel(account.provider)}</td><td>${statusBadge(account.status)}</td>
+      ${cell('weekly_remaining', row?.weekly_remaining == null ? '—' : `${row.weekly_remaining}%`)}
+      ${cell('active', `${row?.active ?? 0} / ${row?.limit ?? '∞'}`)}
+      ${cell('waiting', row?.waiting ?? 0)}${cell('last_minute', row?.last_minute ?? 0)}${cell('peak_active', row?.peak_active ?? 0)}
+      <td><form method="post" action="/admin/account-concurrency/accounts/${encodeURIComponent(account.id)}" class="stack">
+        ${token}
+        <label><span data-i18n="load-limit">At once</span><input type="number" name="limit" min="1" max="500" value="${own?.limit ?? ''}" placeholder="${settings.default_limit}"></label>
+        <label><span data-i18n="load-minute">Per minute</span><input type="number" name="per_minute" min="0" max="10000" value="${own?.per_minute ?? ''}" placeholder="${settings.per_minute}"></label>
+        ${toggle('balanced', 'In the load-balancing pool', own?.balanced)}${save}
+      </form></td>
+    </tr>`;
+  });
+  return `<article class="card stack" id="account-concurrency">
+    <h2 data-i18n="load-heading">Concurrency and load balancing</h2>
+    <p class="muted" data-i18n="load-help">When an account reaches its limit, new requests wait in line. If the line is full or the wait is too long, they are turned away. Leave an account’s limits blank to use the defaults. Load balancing can share work across accounts from the same provider even when limits are off. A device only takes part if its own account is in the pool. Blocked accounts stay blocked.</p>
+    <form method="post" action="/admin/account-concurrency" class="block-rule-form">
+      ${token}${toggle('enabled', 'Turn limits on', settings.enabled)}
+      ${field('default_limit', 'Most requests at once per account', 1, 500)}
+      ${field('per_minute', 'Most new requests per minute per account (0 = no limit)', 0, 10000)}
+      ${field('wait_seconds', 'Longest wait in the queue (seconds)', 0, 600)}
+      ${field('max_waiting', 'Most requests waiting across all accounts', 0, 2000)}
+      ${toggle('balance_enabled', 'Turn load balancing on', settings.balance_enabled)}
+      ${field('spill_seconds', 'Seconds a session waits for its own account before moving', 0, 600)}
+      <div class="block-rule-actions wide">${save}</div>
+    </form>
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr>
+      <th scope="col" data-i18n="expiring-col-account">Account</th>
+      <th scope="col" data-i18n="load-provider">Provider</th>
+      <th scope="col" data-i18n="load-status">Status</th>
+      <th scope="col" data-i18n="load-week">Weekly quota left</th>
+      <th scope="col" data-i18n="load-active">Running now / limit</th>
+      <th scope="col" data-i18n="load-waiting">Waiting</th>
+      <th scope="col" data-i18n="load-starts">Started in the last minute</th>
+      <th scope="col" data-i18n="load-peak">Highest at once in the last hour</th>
+      <th scope="col" data-i18n="load-settings">Account settings</th>
+    </tr></thead><tbody>${rows.join('')}</tbody></table></div>` : ''}
+  </article>`;
+}
+
 export function adminView({
+  concurrencySettings = ACCOUNT_CONCURRENCY_DEFAULTS,
+  concurrencyRows = [],
   blockRules = [],
   failoverAccounts = [],
   failoverDevices = [],
@@ -6149,10 +6203,11 @@ export function adminView({
       <header class="metrics-page-hero">
         <div>
         <h1 data-i18n="admin-page-heading">Administration</h1>
-        <p class="muted" data-i18n="admin-page-intro">Shared settings: how accounts back each other up when quota runs out, and which models the gateway refuses. Every change here is recorded in the audit log with who made it.</p>
+        <p class="muted" data-i18n="admin-page-intro">Shared settings: request limits and load balancing, how accounts back each other up when quota runs out, and which models the gateway refuses. Every change here is recorded in the audit log with who made it.</p>
         </div>
       </header>
       ${error ? `<div class="notice error" role="alert">${escapeHtml(error)}</div>` : ''}
+      ${concurrencySection(failoverAccounts, concurrencyRows, concurrencySettings, csrf)}
       ${failoverSection({ accounts: failoverAccounts, devices: failoverDevices, csrf })}
       ${expiringQuotaSection({
     accounts: failoverAccounts, devices: failoverDevices, settings: expiringQuota, csrf, explainer: expiringExplainer,

@@ -121,7 +121,7 @@ const translations = {
   'failover-move-up': '前移',
   'failover-move-down': '后移',
   'failover-chain-hint': '（可拖动调整）',
-  'admin-page-intro': '共享设置：额度用完时账号之间如何互相顶替，以及网关拒绝哪些模型。这里的每次改动都会连同操作人一起记入审计日志。',
+  'admin-page-intro': '共享设置：请求限制与负载均衡、额度用完时账号之间如何互相顶替，以及网关拒绝哪些模型。这里的每次改动都会连同操作人一起记入审计日志。',
   'failover-remove': '移除',
   'failover-quota-left': '剩余',
   'failover-quota-out': '已用完',
@@ -139,6 +139,26 @@ const translations = {
   'failover-col-returns': '预计切回',
   'failover-col-action': '操作',
   'failover-failback': '立即切回',
+  'load-heading': '并发与负载均衡',
+  'load-help': '账号达到上限时，新请求会排队等待。队列已满或等待超时，请求就会被拒绝。账号的上限留空时使用默认值。即使不开启限制，也可以通过负载均衡让同一服务商的多个账号分担请求。只有设备自己的账号在负载均衡池中，该设备才会参与分流。已屏蔽的账号仍然不可用。',
+  'load-enabled': '开启限制',
+  'load-default_limit': '每个账号最多同时处理的请求数',
+  'load-per_minute': '每个账号每分钟最多开始的请求数（0 表示不限）',
+  'load-wait_seconds': '最长排队时间（秒）',
+  'load-max_waiting': '所有账号合计最多排队的请求数',
+  'load-balance_enabled': '开启负载均衡',
+  'load-spill_seconds': '会话切换前等待原账号的时间（秒）',
+  'load-provider': '服务商',
+  'load-status': '状态',
+  'load-week': '本周剩余额度',
+  'load-active': '正在处理 / 上限',
+  'load-waiting': '排队中',
+  'load-starts': '过去一分钟开始的请求数',
+  'load-peak': '过去一小时最高并发数',
+  'load-settings': '账号设置',
+  'load-limit': '并发上限',
+  'load-minute': '每分钟上限',
+  'load-balanced': '加入负载均衡池',
   'expiring-heading': '临近重置优先使用',
   'expiring-intro': '账号临近每周重置、但还剩大量周额度时，备用链里有它的设备会被自动切过去用它，让这部分额度在重置前用掉而不是作废。之后设备会自动切回。',
   'expiring-rules': '在重置前的窗口期内，账号剩余周额度 ≥ 一条阈值线时生效；阈值线从「窗口开始时阈值」匀速降到「重置时阈值」。设备切过去后，在保持时间内即使账号跌到线下也不切回；保持期过后只要账号仍在线上就继续留下。到了每周重置、或账号额度用完，会立即结束。已排除的账号不会被切过去。',
@@ -1267,6 +1287,35 @@ document.addEventListener('visibilitychange', () => {
 });
 
 applyLanguage(storedLanguage());
+
+let refreshingLoad = false;
+async function refreshAccountLoad() {
+  if (refreshingLoad || document.visibilityState !== 'visible' || !document.getElementById('account-concurrency')) return;
+  refreshingLoad = true;
+  try {
+    const response = await fetch('/admin/account-concurrency.json', { cache: 'no-store' });
+    if (!response.ok) return;
+    const { accounts } = await response.json();
+    if (document.visibilityState !== 'visible') return;
+    for (const reading of accounts) {
+      const row = document.getElementById(`concurrency-${reading.id}`);
+      if (!row) continue;
+      for (const cell of row.querySelectorAll('[data-load]')) {
+        const key = cell.dataset.load;
+        const value = reading[key];
+        if (key === 'active') cell.textContent = `${value} / ${reading.limit ?? '∞'}`;
+        else if (key === 'weekly_remaining') cell.textContent = value == null ? '—' : `${value}%`;
+        else cell.textContent = String(value);
+      }
+    }
+  } catch {
+    return;
+  } finally {
+    refreshingLoad = false;
+  }
+}
+setInterval(refreshAccountLoad, 3_000);
+document.addEventListener('visibilitychange', refreshAccountLoad);
 
 // Overview machine list: live keyword filter. The dropdowns above it narrow by a
 // single account / group / member and reload the page; this hides non-matching

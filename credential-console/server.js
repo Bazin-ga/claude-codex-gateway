@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { accountConcurrency } from './lib/account-concurrency.js';
 import { APP_ASSET_SHA256, APP_ASSET_SOURCE, APP_ASSET_URL } from './lib/app-asset.js';
 import { EXPIRING_QUOTA_EXPLAINER, explainerForPath, sendExplainer } from './lib/explainer-video.js';
 import http from 'node:http';
@@ -870,6 +871,17 @@ export async function createCredentialConsole(options = {}) {
     return `credential_console_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${cookieSecure ? '; Secure' : ''}`;
   }
 
+  function concurrencyReadings(accounts, settings) {
+    return accounts.map(({ id }) => {
+      const weekly = usageMonitor.snapshotForAccount(id)?.windows?.find((entry) => entry.kind === 'weekly');
+      return {
+        id, ...accountConcurrency.snapshot(id),
+        limit: settings.enabled ? settings.accounts[id]?.limit ?? settings.default_limit : null,
+        weekly_remaining: Number.isFinite(weekly?.remaining_percent) ? weekly.remaining_percent : null,
+      };
+    });
+  }
+
   async function accountsWithExternalStatus() {
     return Promise.all(store.publicAccounts().map(async (account) => {
       const internal = store.accountById(account.id);
@@ -1717,13 +1729,60 @@ export async function createCredentialConsole(options = {}) {
       return;
     }
 
+    const concurrencyAccount = routeMatch(path, '/admin/account-concurrency/accounts/:id');
+    if (req.method === 'POST' && (path === '/admin/account-concurrency' || concurrencyAccount)) {
+      const session = requireSession(req, res);
+      if (!session) return;
+      const form = await readForm(req).catch(() => ({}));
+      if (!checkCsrf(session, form)) {
+        sendHtml(res, 403, messageView('Request refused (请求被拒绝)', 'Invalid CSRF token (令牌无效).', { error: true, openMode }));
+        return;
+      }
+      const actor = session.admin_identity ?? 'anonymous';
+      const anchor = concurrencyAccount ? `#concurrency-${encodeURIComponent(concurrencyAccount.id)}` : '#account-concurrency';
+      try {
+        if (concurrencyAccount) {
+          await store.setAccountConcurrencyAccount(concurrencyAccount.id, {
+            limit: form.limit, perMinute: form.per_minute, balanced: form.balanced === '1', actor,
+          });
+        } else {
+          await store.setAccountConcurrency({
+            enabled: form.enabled === '1', default_limit: form.default_limit, per_minute: form.per_minute,
+            wait_seconds: form.wait_seconds, max_waiting: form.max_waiting,
+            balance_enabled: form.balance_enabled === '1', spill_seconds: form.spill_seconds, actor,
+          });
+        }
+        accountConcurrency.wake();
+        redirect(res, `/admin${anchor}`);
+      } catch (error) {
+        const bounds = /^(\w+) must be an integer between (\d+) and (\d+)\./.exec(error.message);
+        const message = bounds
+          ? `${error.message}（${bounds[1]} 必须是 ${bounds[2]} 到 ${bounds[3]} 之间的整数）`
+          : 'Could not save concurrency settings. Reload and try again.（无法保存并发设置，请刷新后重试。）';
+        redirect(res, `/admin?error=${encodeURIComponent(message)}${anchor}`);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/admin/account-concurrency.json') {
+      if (!requireSession(req, res)) return;
+      const accounts = store.publicAccounts().filter((account) => ['claude', 'codex'].includes(account.provider));
+      sendJson(res, 200, { accounts: concurrencyReadings(accounts, store.accountConcurrencySettings()) },
+        { 'Cache-Control': 'no-store' });
+      return;
+    }
+
     if (req.method === 'GET' && path === '/admin') {
       const session = requireSession(req, res);
       if (!session) return;
+      const failoverAccounts = (await accountsWithExternalStatus())
+        .filter((account) => ['claude', 'codex'].includes(account.provider));
+      const concurrencySettings = store.accountConcurrencySettings();
       sendHtml(res, 200, adminView({
         blockRules: store.modelBlockRules(),
-        failoverAccounts: (await accountsWithExternalStatus())
-          .filter((account) => ['claude', 'codex'].includes(account.provider)),
+        failoverAccounts,
+        concurrencySettings,
+        concurrencyRows: concurrencyReadings(failoverAccounts, concurrencySettings),
         failoverDevices: store.publicDevices()
           .filter((device) => device.account_failover && !device.revoked_at),
         expiringExplainer: EXPIRING_QUOTA_EXPLAINER,
